@@ -33,6 +33,10 @@ def validate_stream_event(event: Mapping[str, object]) -> dict[str, object]:
         if not isinstance(normalized.get("metadata"), Mapping):
             raise ValueError("completed.metadata must be an object.")
         expected_keys = {"type", "telemetry", "metadata"}
+        if "tool_calls" in normalized:
+            if not isinstance(normalized["tool_calls"], list):
+                raise ValueError("completed.tool_calls must be an array.")
+            expected_keys.add("tool_calls")
     elif event_type == "error":
         error = normalized.get("error")
         if not isinstance(error, Mapping):
@@ -82,7 +86,7 @@ def validate_stream(events: Iterable[Mapping[str, object]]) -> None:
         raise ValueError("A Granite stream cannot continue after a terminal event.")
     if any(event["type"] not in {"delta"} for event in stream[1:-1]):
         raise ValueError("Only delta events may appear between start and termination.")
-    if stream[-1]["type"] == "completed" and not any(
+    if stream[-1]["type"] == "completed" and not stream[-1].get("tool_calls") and not any(
         event["type"] == "delta" for event in stream
     ):
         provider = stream[-1]["telemetry"].get("provider")

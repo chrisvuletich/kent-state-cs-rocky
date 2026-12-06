@@ -93,6 +93,7 @@ def load_api_with_test_initialization_seam(environment_overrides=None):
     module = importlib.util.module_from_spec(spec)
     sys.path.insert(0, str(API_ROCKY_DIR))
     environment = {
+        "OLLAMA_MODEL": "gemma4:latest",
         "ROCKY_APP_ENV": "test",
         "ROCKY_CHAT_API_KEY": "",
         "ROCKY_RESPONSES_RATE_LIMIT_PER_MINUTE": "10",
@@ -502,7 +503,7 @@ class ApiRockyRouteContractTests(unittest.TestCase):
                 {"store": "false"},
                 {"conversation_id": ["not", "a", "string"]},
                 {"instructions": "   "},
-                {"reasoning": {"effort": "low"}},
+                {"reasoning": {"effort": "low", "summary": "detailed"}},
             ):
                 response = self.client.post(
                     "/v1/responses",
@@ -512,6 +513,412 @@ class ApiRockyRouteContractTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 400)
 
         request_ai.assert_not_called()
+
+    def test_buffered_functions_use_responses_shape_and_preserve_order(self):
+        api = self.api
+        tool = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+        with (patch.object(api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"),
+              patch.object(api, "get_key_doc", return_value={"key_id": "test"}),
+              patch.object(api.requests, "post") as provider):
+            provider.return_value.status_code = 200
+            for text in ("", "Checking."):
+                provider.return_value.json.return_value = {
+                    "output_text": text, "metadata": {"requested_effort": None, "effective_effort": "medium", "thinking_present": True},
+                    "telemetry": {"provider": {"stop_reason": "stop"}},
+                    "tool_calls": [{"function": {"name": "lookup", "arguments": {"room": i}}} for i in (1, 2)],
+                }
+                result = self.client.post("/v1/responses", headers={"Authorization": "Bearer test"},
+                    json={"model": api.PUBLIC_MODEL, "input": "Find rooms", "tools": [tool], "store": False})
+                self.assertEqual(result.status_code, 200)
+                items = result.json["output"]
+                self.assertEqual([i["type"] for i in items], (["message"] if text else []) + ["function_call"] * 2)
+                calls = items[-2:]
+                self.assertEqual([json.loads(c["arguments"]) for c in calls], [{"room": 1}, {"room": 2}])
+                self.assertEqual(len({c[k] for k in ("call_id", "id") for c in calls}), 4)
+                self.assertEqual(result.json["tools"], [tool])
+                self.assertEqual(result.json["tool_choice"], "auto")
+
+    def test_calls_require_normal_stop_on_both_transports(self):
+        api = self.api
+        body = {"model": api.PUBLIC_MODEL, "input": "Find room", "store": False,
+                "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]}
+        headers = {"Authorization": "Bearer test"}
+        with (patch.object(api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"),
+              patch.object(api, "ENABLE_STREAMING", True),
+              patch.object(api, "get_key_doc", return_value={"key_id": "test"}),
+              patch.object(api.requests, "post") as post,
+              patch.object(api, "request_ai_stream") as stream):
+            post.return_value.status_code = 200
+            for reason in (None, "cancelled", "length", "stop"):
+                with self.subTest(reason=reason):
+                    terminal = {"tool_calls": [{"function": {"name": "lookup", "arguments": {}}}],
+                                "metadata": {"requested_effort": None, "effective_effort": "medium", "thinking_present": False},
+                                "telemetry": {"provider": {} if reason is None else {"stop_reason": reason}}}
+                    post.return_value.json.return_value = {**terminal, "output_text": ""}
+                    stream.return_value, _ = make_granite_event_stream(api, [{"type": "completed", **terminal}])
+                    buffered = self.client.post("/v1/responses", headers=headers, json=body)
+                    events = decode_sse_events(self.client.post("/v1/responses", headers=headers, json={**body, "stream": True}))
+                    self.assertEqual(any("arguments" in e["type"] for e in events), reason == "stop")
+                    if reason not in ("length", "stop"):
+                        self.assertEqual((buffered.status_code, buffered.json["error"]["code"]), (502, "invalid_model_response"))
+                        self.assertEqual((events[-1]["type"], events[-1]["code"]), ("error", "invalid_model_response"))
+                    else:
+                        for result in (buffered.json, events[-1]["response"]):
+                            self.assertEqual(result["status"], "completed" if reason == "stop" else "incomplete")
+                            self.assertEqual(any(i["type"] == "function_call" for i in result["output"]), reason == "stop")
+
+    def test_disabled_functions_preserve_history_and_allow_images(self):
+        api = self.api
+        tool = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+        body = {"model": api.PUBLIC_MODEL, "input": "Hello", "tools": [tool], "tool_choice": "none"}
+        with (patch.object(api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"),
+              patch.object(api, "ENABLE_IMAGE_INPUT", True), patch.object(api, "MAX_CONTEXT_CHARS", 64)):
+            history = api.normalize_input_messages("Earlier message")
+            payload, _, omitted, retained = api.build_granite_payload_with_context(body, history)
+            self.assertEqual((omitted, retained), (0, history))
+            self.assertNotIn("tools", payload)
+            self.assertTrue(api.validate_public_request({**body, "tools": [{"type": "invalid"}]}))
+            images = []
+            body["input"] = json.loads(IMAGE_INPUT_FIXTURE.read_text())["input"]
+            self.assertIsNone(api.validate_public_request(body, images))
+            payload, *_ = api.build_granite_payload_with_context(body, validated_images=images)
+            self.assertTrue(api.messages_contain_images(payload["input"]))
+            self.assertNotIn("tools", payload)
+            stored = history + [{"type": "function_call", "call_id": "c", "name": "lookup", "arguments": "{}"},
+                                {"type": "function_call_output", "call_id": "c", "output": "Room"}]
+            with patch.object(api, "MAX_CONTEXT_CHARS", 4096), self.assertRaisesRegex(api.ToolError, "image history"):
+                api.build_granite_payload_with_context(body, stored, images)
+
+    def test_reference_keywords_only_rejected_in_schema_positions(self):
+        api = self.api
+        for key in ("$ref", "$dynamicRef", "$recursiveRef"):
+            with self.subTest(key=key):
+                schema = {"type": "object", "properties": {key: {"enum": [{key: "literal"}]}}}
+                body = {"tools": [{"type": "function", "name": "lookup", "parameters": schema}]}
+                self.assertEqual(api.active_tools(body, "qwen4:35b-a3b-q4_K_M"), body["tools"])
+                schema["properties"][key] = {key: "#"}
+                with self.assertRaisesRegex(api.ToolError, "references"):
+                    api.active_tools(body, "qwen4:35b-a3b-q4_K_M")
+
+    def test_stored_and_stateless_function_results_and_owner_isolation(self):
+        api = self.api
+        tool = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+        def post(body, key="mine"):
+            return self.client.post("/v1/responses", headers={"Authorization": "Bearer " + key},
+                                    json={"model": api.PUBLIC_MODEL, **body})
+        with (patch.object(api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"),
+              patch.object(api, "responses_col", MongitaClientMemory().db.responses),
+              patch.object(api, "get_key_doc", side_effect=lambda key: {"key_id": key}),
+              patch.object(api, "request_ai") as generate):
+            generate.return_value = {"output_text": "Checking", "tool_calls": [
+                {"function": {"name": "lookup", "arguments": {"n": n}}} for n in [1, 2]]}
+            first = post({"input": "Find rooms", "tools": [tool]})
+            self.assertEqual(first.status_code, 200)
+            parent = {"previous_response_id": first.json["id"]}
+            outputs = [{"type": "function_call_output", "call_id": c["call_id"], "output": "Room"}
+                       for c in first.json["output"] if c["type"] == "function_call"]
+            generate.reset_mock()
+            for bad in ("Go on", outputs[:1], [outputs[0], outputs[0]], [{**outputs[0], "call_id": "unknown"}]):
+                self.assertEqual(post({**parent, "input": bad}).status_code, 400)
+            self.assertEqual(post({**parent, "input": outputs}, "other").status_code, 404)
+            generate.assert_not_called()
+            generate.return_value = {"output_text": "Room"}
+            final = post({**parent, "input": outputs})
+            self.assertEqual(final.status_code, 200)
+            stored_input = generate.call_args.args[0]["input"]
+            again = post({"previous_response_id": final.json["id"], "input": outputs})
+            self.assertEqual(again.status_code, 400)
+            replay = post({"store": False, "input": [
+                {"role": "user", "content": "Find rooms"}, *first.json["output"], *outputs]})
+            self.assertEqual(replay.status_code, 200)
+            self.assertEqual(generate.call_args.args[0]["input"], stored_input)
+            self.assertNotIn("tools", generate.call_args.args[0])
+            with patch.object(api, "MAX_CONTEXT_CHARS", sum(len(json.dumps(o)) for o in outputs)):
+                self.assertEqual(post({**parent, "input": outputs}).status_code, 400)
+
+    def test_public_streamed_functions_are_ordered_storable_and_sdk_compatible(self):
+        api = self.api
+        tool = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+        with (patch.object(api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"),
+              patch.object(api, "ENABLE_STREAMING", True),
+              patch.object(api, "get_key_doc", return_value={"key_id": "test"}),
+              patch.object(api, "save_response_context") as save):
+            for text, count, reason in [("", 1, "stop"), ("Checking", 2, "stop"), ("Hi", 0, "stop"), ("", 0, "length")]:
+                with self.subTest(text=text, count=count, reason=reason):
+                    calls = [{"function": {"name": "lookup", "arguments": {"n": n}}} for n in range(count)]
+                    terminal = {"type": "completed", "tool_calls": calls,
+                                "metadata": {"requested_effort": None, "effective_effort": "medium", "thinking_present": False},
+                                "telemetry": {"provider": {"stop_reason": reason}}}
+                    stream, _ = make_granite_event_stream(api, ([{"type": "delta", "text": text}] if text else []) + [terminal])
+                    with patch.object(api, "request_ai_stream", return_value=stream):
+                        response = self.client.post("/v1/responses", headers={"Authorization": "Bearer test"},
+                            json={"model": api.PUBLIC_MODEL, "input": "Find rooms", "tools": [tool], "stream": True}, buffered=True)
+                    events = decode_sse_events(response)
+                    for i, event in enumerate(events):
+                        STREAM_EVENT_ADAPTER.validate_python(event)
+                        self.assertEqual(event["sequence_number"], i)
+                    self.assertEqual(events[-1]["type"], "response.incomplete" if reason == "length" else "response.completed")
+                    output = events[-1]["response"]["output"]
+                    self.assertEqual(output, [e["item"] for e in events if e["type"] == "response.output_item.done"])
+                    expected_types = (["message"] if text or reason == "length" else []) + ["function_call"] * count
+                    self.assertEqual([item["type"] for item in output], expected_types)
+                    for delta in (e for e in events if e["type"] == "response.function_call_arguments.delta"):
+                        item = output[delta["output_index"]]
+                        self.assertEqual((delta["delta"], delta["item_id"]), (item["arguments"], item["id"]))
+                        self.assertIn(item, save.call_args.args[2])
+
+    def test_streamed_call_only_turn_and_streamed_followup(self):
+        api = self.api
+        meta = {"requested_effort": None, "effective_effort": "medium", "thinking_present": False}
+        fn = {"name": "lookup", "arguments": {}}
+        tool = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+        with (patch.object(api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"),
+              patch.object(api, "ENABLE_STREAMING", True),
+              patch.object(api, "get_key_doc", return_value={"key_id": "test"}),
+              patch.object(api, "responses_col", MongitaClientMemory().db.responses),
+              patch.object(api, "request_ai_stream") as send):
+            def turn(body, frames):
+                send.return_value, _ = make_granite_event_stream(api, frames)
+                result = self.client.post("/v1/responses", headers={"Authorization": "Bearer test"}, buffered=True,
+                    json={"model": api.PUBLIC_MODEL, "stream": True, **body})
+                return decode_sse_events(result)
+            complete = {"type": "completed", "telemetry": {"provider": {"stop_reason": "stop"}}, "metadata": meta}
+            first = turn({"tools": [tool], "input": "Find room"}, [{**complete, "tool_calls": [{"function": fn}]}])
+            self.assertEqual([e["type"] for e in first], ["response.created", "response.in_progress",
+                "response.output_item.added", "response.function_call_arguments.delta",
+                "response.function_call_arguments.done", "response.output_item.done", "response.completed"])
+            answer = first[-1]["response"]
+            result = {"type": "function_call_output", "call_id": answer["output"][0]["call_id"], "output": "MAPLE-731"}
+            final = turn({"previous_response_id": answer["id"], "input": [result]},
+                         [{"type": "delta", "text": "MAPLE-731"}, complete])
+            self.assertEqual(final[-1]["response"]["output_text"], "MAPLE-731")
+            self.assertIn(result, send.call_args.args[0]["input"])
+            for bad in [complete, {**complete, "tool_calls": [{"function": {**fn, "name": "unknown"}}]}]:
+                failed = turn({"tools": [tool], "input": "Find room"}, [bad])
+                self.assertEqual(failed[-1]["type"], "error")
+                self.assertFalse(any("arguments" in event["type"] for event in failed))
+
+    def test_tool_json_redacted_in_all_audit_copies_not_live_data(self):
+        api = self.api
+        encoded = json.dumps({"room": 12, "nested": [{"api_key": "synthetic-secret"}]})
+        items = [{"type": "function_call", "arguments": encoded}, {"type": "function_call_output", "output": encoded}]
+        request = {"input": items}
+        with patch.object(api, "telemetry_store") as store:
+            api.finish_telemetry_interaction({}, "completed", response_payload={"output": items})
+            response = store.record_terminal.call_args.kwargs["terminal_record"]["response"]["body"]
+        for copy in (api.telemetry_request_record(request)["body"]["input"], api.telemetry_model_input_record(request)["input"], response["output"]):
+            self.assertNotIn("synthetic-secret", str(copy))
+            for field, item in zip(("arguments", "output"), copy):
+                self.assertEqual(json.loads(item[field]), {"room": 12, "nested": [{"api_key": "[REDACTED]"}]})
+        self.assertEqual([items[0]["arguments"], items[1]["output"]], [encoded, encoded])
+        self.assertEqual(api.redact_tool_json("Room 12", arguments=False), "Room 12")
+        self.assertEqual(api.redact_tool_json('{"password":"oops"', arguments=True), "[REDACTED]")
+
+    def test_malformed_function_schema_returns_field_specific_400(self):
+        api = self.api
+        with (patch.object(api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"),
+              patch.object(api, "get_key_doc", return_value={"key_id": "test"}),
+              patch.object(api, "request_ai") as dispatch):
+            for fields, path in [
+                ({"properties": []}, "properties"), ({"required": True}, "required"),
+                ({"required": ["a", "a"]}, "required"), ({"properties": {"a": {"items": 1}}}, "properties.a.items"),
+                ({"additionalProperties": 1}, "additionalProperties"), ({"properties": {"a": {"type": "unknown"}}}, "properties.a.type"),
+            ]:
+                tool = {"type": "function", "name": "lookup", "parameters": {"type": "object", **fields}}
+                result = self.client.post("/v1/responses", headers={"Authorization": "Bearer test"},
+                    json={"model": api.PUBLIC_MODEL, "input": "Hi", "tools": [tool]})
+                self.assertEqual(result.status_code, 400)
+                self.assertEqual(result.json["error"]["param"], "tools[0].parameters." + path)
+            dispatch.assert_not_called()
+
+    def test_tool_validation_is_bounded_before_dispatch(self):
+        api = self.api
+        fn = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+        with patch.object(api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"):
+            base = {"model": api.PUBLIC_MODEL, "input": "Hi", "store": False, "tools": [fn]}
+            for extra, param in [
+                ({"tools": [fn, fn]}, "tools[1].name"), ({"tools": [fn] * 17}, "tools"),
+                ({"tools": [{**fn, "description": "x" * 32768}]}, "tools"),
+                ({"tools": [{**fn, "parameters": {"type": "object", "$ref": "#"}}]}, "tools[0].parameters"),
+                ({"tools": [{**fn, "strict": True}]}, "tools[0].strict"),
+                ({"tool_choice": "required"}, "tool_choice"), ({"parallel_tool_calls": 1}, "parallel_tool_calls"),
+                ({"stream": True}, "stream"),
+            ]:
+                with self.subTest(param=param):
+                    self.assertEqual(api.validate_public_request({**base, **extra})["param"], param)
+            self.assertIsNone(api.validate_public_request({**base, "tools": []}))
+            self.assertIsNone(api.validate_public_request({**base, "tool_choice": "none"}))
+
+    def test_reasoning_errors_are_field_specific_and_never_dispatch(self):
+        with (
+            patch.object(self.api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"),
+            patch.object(self.api, "get_key_doc", return_value={"key_id": "key"}),
+            patch.object(self.api, "request_ai") as buffered,
+            patch.object(self.api, "request_ai_stream") as streaming,
+        ):
+            for value, param, code in [
+                (None, "reasoning", "invalid_type"), ("low", "reasoning", "invalid_type"),
+                ({}, "reasoning.effort", "missing_required_parameter"),
+                ({"effort": []}, "reasoning.effort", "invalid_type"),
+                ({"effort": True}, "reasoning.effort", "invalid_type"),
+                ({"effort": "max"}, "reasoning.effort", "invalid_value"),
+                ({"effort": "low", "summary": "detailed"}, "reasoning.summary", "unsupported_parameter"),
+                ({"effort": "low", "extra": 1}, "reasoning.extra", "unsupported_parameter"),
+            ]:
+                with self.subTest(value=value):
+                    result = self.client.post("/v1/responses", headers={"Authorization": "Bearer test"},
+                        json={"model": self.api.PUBLIC_MODEL, "input": "Hi", "stream": True, "reasoning": value})
+                    self.assertEqual(result.status_code, 400)
+                    self.assertEqual((result.json["error"]["param"], result.json["error"]["code"]), (param, code))
+            buffered.assert_not_called()
+            streaming.assert_not_called()
+
+    def test_reasoning_not_enabled_by_public_alias_or_on_unverified_quant(self):
+        with (patch.object(self.api, "PUBLIC_MODEL", "qwen4:35b-a3b-q4_K_M"),
+              patch.object(self.api, "INFERENCE_MODEL", "qwen4:another-quant")):
+            self.assertEqual(self.api.model_capabilities()["supported_reasoning_efforts"], [])
+            err = self.api.validate_public_request({
+                "model": self.api.PUBLIC_MODEL, "input": "Hi", "reasoning": {"effort": "low"},
+            })
+            self.assertEqual((err["param"], err["code"]), ("reasoning", "unsupported_parameter"))
+
+    def test_qwen_discovery_requires_matching_live_bridge_policy(self):
+        with (patch.object(self.api, "get_key_doc", return_value={"key_id": "key"}),
+              patch.object(self.api, "_discovery_valid_until", 0),
+              patch.object(self.api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"),
+              patch.object(self.api, "fetch_granite_readiness") as fetch):
+            policy = self.api.generation_policy_capabilities()
+            old = {k: v for k, v in policy.items() if k != "supported_reasoning_efforts"}
+            for status, generation, expected in [(200, old, 503), (503, policy, 503), (200, policy, 200)]:
+                with self.subTest(status=status, generation=generation):
+                    fetch.return_value = status, {"model": self.api.INFERENCE_MODEL, "capabilities": {"generation": generation}}
+                    result = self.client.get("/v1/models", headers={"Authorization": "Bearer test"})
+                    self.assertEqual(result.status_code, expected)
+                    if expected == 200:
+                        meta = result.json["data"][0]["metadata"]
+                        self.assertEqual(meta["supported_reasoning_efforts"], ["none", "low", "medium", "high", "xhigh"])
+                        self.assertEqual(meta["default_reasoning_effort"], "medium")
+
+    def test_discovery_and_readiness_agree_on_advertised_features(self):
+        api = self.api
+        with (patch.object(api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"),
+              patch.object(api, "ENABLE_IMAGE_INPUT", True), patch.object(api, "ENABLE_STREAMING", True),
+              patch.object(api, "_discovery_valid_until", 0), patch.object(api, "api_keys_col", Mock()),
+              patch.object(api, "get_key_doc", return_value={"key_id": "key"}),
+              patch.object(api, "fetch_granite_readiness") as fetch):
+            caps = {"generation": api.generation_policy_capabilities(), "supports_streaming": True,
+                    "supports_image_input": True, "image_limits": api.image_limit_capabilities()}
+            bridge = {"model": api.INFERENCE_MODEL, "queue": granite_queue_payload(api),
+                      "timeouts": granite_timeout_payload(api)}
+            for mismatch in ({"supports_image_input": False}, {"image_limits": {}}, {"supports_streaming": False}, {}):
+                with self.subTest(mismatch=mismatch):
+                    fetch.return_value = 200, {**bridge, "capabilities": {**caps, **mismatch}}
+                    expected = 503 if mismatch else 200
+                    self.assertEqual(self.client.get("/ready").status_code, expected)
+                    self.assertEqual(self.client.get("/v1/models", headers={"Authorization": "Bearer test"}).status_code, expected)
+            # Even during the discovery TTL, /ready reports a new failure immediately.
+            fetch.return_value = 503, {}
+            self.assertEqual(self.client.get("/ready").status_code, 503)
+
+    def test_discovery_coalesces_probes_expires_and_retries_failures(self):
+        from concurrent.futures import Future, ThreadPoolExecutor
+        from threading import Event
+
+        api = self.api
+        joined = Event()
+        class ObservedFuture(Future):
+            def result(self, timeout=None):
+                joined.set()
+                return super().result(timeout=3)
+
+        def slow_probe():
+            self.assertTrue(joined.wait(3))
+            return 200, {"model": api.INFERENCE_MODEL, "capabilities": {"generation": api.generation_policy_capabilities()}}
+
+        with (patch.object(api, "_discovery_valid_until", 0), patch.object(api, "Future", ObservedFuture),
+              patch.object(api.time, "monotonic", return_value=10) as clock,
+              patch.object(api, "fetch_granite_readiness", side_effect=slow_probe) as fetch,
+              ThreadPoolExecutor(max_workers=2) as pool):
+            calls = [pool.submit(api.discovery_bridge_ready) for _ in range(2)]
+            self.assertTrue(all(call.result(timeout=5) for call in calls))
+            self.assertTrue(api.discovery_bridge_ready())
+            fetch.assert_called_once()
+            clock.return_value += api.DISCOVERY_TTL_SECONDS
+            fetch.side_effect = [api.requests.Timeout(), (503, {}), slow_probe()]
+            self.assertFalse(api.discovery_bridge_ready())
+            self.assertFalse(api.discovery_bridge_ready())
+            self.assertTrue(api.discovery_bridge_ready())
+            self.assertEqual(fetch.call_count, 4)
+
+    def test_old_or_mismatched_bridge_cannot_confirm_a_qwen_override(self):
+        api = self.api
+        with (patch.object(api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"),
+              patch.object(api, "ENABLE_STREAMING", True),
+              patch.object(api, "get_key_doc", return_value={"key_id": "key"}),
+              patch.object(api.requests, "post") as post,
+              patch.object(api, "save_response_context") as save):
+            body = {"model": api.PUBLIC_MODEL, "input": "Hello", "reasoning": {"effort": "none"}}
+            headers = {"Authorization": "Bearer test"}
+            for meta in ({}, {"requested_effort": "none", "effective_effort": "medium", "thinking_present": True}):
+                with self.subTest(meta=meta):
+                    post.return_value.status_code = 200
+                    post.return_value.json.return_value = {"output_text": "BLUE", "metadata": meta}
+                    result = self.client.post("/v1/responses", json=body, headers=headers)
+                    self.assertEqual(result.status_code, 502)
+                    self.assertEqual(result.json["error"]["code"], "invalid_model_response")
+                    stream, _ = make_granite_event_stream(api, [
+                        {"type": "delta", "text": "BLUE"},
+                        {"type": "completed", "telemetry": {}, "metadata": meta},
+                    ])
+                    with patch.object(api, "request_ai_stream", return_value=stream):
+                        result = self.client.post("/v1/responses", json={**body, "stream": True}, headers=headers, buffered=True)
+                    events = decode_sse_events(result)
+                    self.assertEqual((events[-1]["type"], events[-1]["code"]), ("error", "invalid_model_response"))
+                    self.assertNotIn("response.completed", [e["type"] for e in events])
+            save.assert_not_called()
+
+    def test_reasoning_is_scoped_to_one_turn_and_only_safe_metadata_is_logged(self):
+        api = self.api
+        headers = {"Authorization": "Bearer test"}
+        with (patch.object(api, "INFERENCE_MODEL", "qwen4:35b-a3b-q4_K_M"),
+              patch.object(api, "ENABLE_STREAMING", True),
+              patch.object(api, "get_key_doc", return_value={"key_id": "key-one"}),
+              patch.object(api, "finish_telemetry_interaction", return_value=True) as finish,
+              patch.object(api, "save_response_context") as save,
+              patch.object(api, "load_response_context") as load):
+            meta = {"requested_effort": "none", "effective_effort": "none", "thinking_present": False, "thinking": "secret trace"}
+            with patch.object(api, "request_ai", return_value={"output_text": "BLUE", "metadata": meta}) as send:
+                first = self.client.post("/v1/responses", headers=headers, json={
+                    "model": api.PUBLIC_MODEL, "input": "Remember blue", "reasoning": {"effort": "none"}})
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(send.call_args.args[0]["reasoning"], {"effort": "none"})
+            self.assertEqual(first.json["reasoning"], {"effort": "none"})
+            self.assertEqual(finish.call_args.kwargs["additional_fields"]["reasoning"], {
+                "requested_effort": "none", "effective_effort": "none", "ollama_think": False, "thinking_present": False,
+            })
+            saved_history = save.call_args.args[2]
+            self.assertNotIn("reasoning", str(saved_history))
+            self.assertNotIn("secret trace", str(saved_history) + str(finish.call_args) + first.get_data(as_text=True))
+            load.return_value = saved_history
+            stream, _ = make_granite_event_stream(api, [
+                {"type": "delta", "text": "BLUE"},
+                {"type": "completed", "telemetry": {}, "metadata": {
+                    "requested_effort": None, "effective_effort": "medium", "thinking_present": True, "thinking": "secret trace"}},
+            ])
+            with patch.object(api, "request_ai_stream", return_value=stream) as send_stream:
+                second = self.client.post("/v1/responses", headers=headers, buffered=True, json={
+                    "model": api.PUBLIC_MODEL, "input": "Which color?", "stream": True,
+                    "previous_response_id": first.json["id"], "store": False})
+            self.assertEqual(second.status_code, 200)
+            self.assertNotIn("reasoning", send_stream.call_args.args[0])
+            events = decode_sse_events(second)
+            self.assertEqual(events[-1]["type"], "response.completed")
+            for e in (events[0], events[1], events[-1]):
+                self.assertEqual(e["response"]["reasoning"], {"effort": "medium"})
+            self.assertEqual(finish.call_args.kwargs["additional_fields"]["reasoning"], {
+                "requested_effort": None, "effective_effort": "medium", "ollama_think": "high", "thinking_present": True,
+            })
+            self.assertNotIn("secret trace", str(finish.call_args) + second.get_data(as_text=True))
 
     def test_streaming_is_rejected_while_public_rollout_flag_is_disabled(self):
         with (
@@ -1250,6 +1657,10 @@ class ApiRockyRouteContractTests(unittest.TestCase):
             response.get_json()["data"][0]["metadata"],
             {
                 "default_reasoning_effort": self.api.DEFAULT_REASONING_EFFORT,
+                "supported_reasoning_efforts": self.api.supported_efforts(self.api.INFERENCE_MODEL),
+                "supports_buffered_function_calls": False,
+                "supports_function_call_outputs": False,
+                "supports_streaming_function_calls": False,
                 "max_context_characters": self.api.MAX_CONTEXT_CHARS,
                 "max_context_tokens": self.api.MAX_CONTEXT_TOKENS,
                 "max_image_bytes": self.api.MAX_IMAGE_BYTES,

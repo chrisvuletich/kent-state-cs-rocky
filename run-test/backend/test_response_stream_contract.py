@@ -139,9 +139,9 @@ class ResponseStreamContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same item id"):
             validate_text_stream_events(item_mismatch)
 
-    def test_encoder_rejects_events_outside_the_text_stream_subset(self):
+    def test_encoder_rejects_unsupported_events(self):
         with self.assertRaisesRegex(ValueError, "Unsupported"):
-            encode_sse_event({"type": "response.function_call_arguments.delta"})
+            encode_sse_event({"type": "response.audio.delta"})
 
     def test_terminal_error_event_is_sdk_compatible(self):
         event = build_stream_error_event(

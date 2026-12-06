@@ -129,7 +129,9 @@ def _validate_event(event):
         if not isinstance(text, str) or not text:
             raise GraniteStreamError("bad_response")
     elif event_type == "completed":
-        if set(event) != {"type", "telemetry", "metadata"}:
+        if set(event) - {"tool_calls"} != {"type", "telemetry", "metadata"}:
+            raise GraniteStreamError("bad_response")
+        if "tool_calls" in event and not isinstance(event["tool_calls"], list):
             raise GraniteStreamError("bad_response")
         if not isinstance(event.get("telemetry"), Mapping):
             raise GraniteStreamError("bad_response")
@@ -216,7 +218,7 @@ class GraniteEventStream:
 
             if terminal_event is None:
                 raise GraniteStreamError("bad_response")
-            if terminal_event["type"] == "completed" and not saw_delta:
+            if terminal_event["type"] == "completed" and not saw_delta and not terminal_event.get("tool_calls"):
                 provider = terminal_event["telemetry"].get("provider")
                 if not isinstance(provider, Mapping) or provider.get("stop_reason") != "length":
                     raise GraniteStreamError("bad_response")

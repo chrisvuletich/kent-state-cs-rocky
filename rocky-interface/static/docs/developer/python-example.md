@@ -120,6 +120,30 @@ if response.status == "incomplete":
     print("Answer unfinished:", response.incomplete_details.reason)
 ```
 
+## Try a local function call
+
+Download [room_lookup.py](/examples/room_lookup.py). It asks for the room of
+a fictional course. The first response can contain a function call instead of
+text. Your Python program checks the function name and arguments, looks up a
+room code locally, and sends it back using the call's `call_id`. Rocky never
+runs your code. The second answer should contain the same room code.
+
+With `ROCKY_API_KEY` set in your environment, run:
+
+```sh
+python -m pip install openai==2.53.0
+python room_lookup.py
+python room_lookup.py --stream --stateless
+```
+
+The first command after installation continues a stored response by ID. The
+second replays the original input, returned items and lookup result without
+storing a continuation. Each run uses two generation requests. The example
+chooses reasoning effort `none` for buffered requests and `low` for streaming,
+and checks model support before generating. In streaming mode it waits for
+`response.completed` before acting. Tool selection is automatic: a normal
+text answer on the first turn is valid API behavior but does not pass this demo.
+
 ## Next Steps
 
 - [Generate your API key](/?frame=help&doc=apikey).

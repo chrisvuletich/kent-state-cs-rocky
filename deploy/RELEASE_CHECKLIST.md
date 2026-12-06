@@ -4,6 +4,41 @@ Use this checklist for a candidate that has already been reviewed and is ready
 for the Rocky and Granite hosts. It keeps the normal path short while preserving
 the checks needed for a safe streaming or image-input rollout.
 
+## Function calling and reasoning
+
+Keep the model tag unchanged and schedule a coordinated maintenance window.
+The old Rocky API compares the entire generation policy for equality, so its
+`/ready` is expected to return 503 **between** these two upgrades.
+
+1. Record both previous revisions. Deploy the shared code and bridge on Granite
+   first. Check **Granite's authenticated `/ready` directly** for HTTP 200,
+   the expected model, and the new generation capabilities. If Granite fails,
+   stop and restore its previous revision; do not upgrade Rocky.
+2. Upgrade Rocky immediately after Granite passes. Require **both** readiness
+   endpoints to return 200 and run the doctor before the checks below. A
+   continued mismatch is not the expected transition: keep traffic out and
+   correct it or restore the previously working pair.
+3. Verify discovery with a regular key. For Qwen, `/v1/models` shares one
+   in-flight probe per Rocky worker and reuses success for up to five seconds;
+   failures are not cached. Use `/ready`, which always probes directly, for
+   restart and rollback decisions. Only reopen traffic after live sign-off.
+
+From the candidate checkout with the test dependencies installed and a regular
+deployment-test key in `ROCKY_API_KEY`, run the actual student example:
+
+```sh
+python rocky-interface/static/examples/room_lookup.py
+python rocky-interface/static/examples/room_lookup.py --stream --stateless
+```
+
+These target the public Rocky URL by default. Each run must print a fresh
+`MAPLE-…` code after two generations. Record the revision and which checks
+passed, never the key. In a signed-in website session also send an ordinary
+text prompt, ask a follow-up that relies on its answer, then attach a small
+local image and ask about a visible detail. Confirm each turn finishes with a
+visible answer. No tool picker or API key should be necessary for website chat.
+Do not sign off using mocked SDK tests or a direct Ollama request alone.
+
 ## 1. Verify the candidate locally
 
 From an activated project environment at the candidate revision:

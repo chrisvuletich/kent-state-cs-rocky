@@ -683,7 +683,7 @@ class RockyDoctorTests(unittest.TestCase):
             runtime_check.detail,
         )
         self.assertIn(
-            "ROCKY_DEFAULT_REASONING_EFFORT must be low, medium, high, or max",
+            "ROCKY_DEFAULT_REASONING_EFFORT must be one of: low, medium, high, max",
             runtime_check.detail,
         )
         self.assertIn(

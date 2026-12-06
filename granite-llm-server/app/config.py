@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Collection
 from urllib.parse import urlparse
 
 
@@ -13,7 +14,7 @@ def env_text(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
 
 
-def env_choice(name: str, default: str, choices: set[str]) -> str:
+def env_choice(name: str, default: str, choices: Collection[str]) -> str:
     value = env_text(name, default).lower() or default
     if value not in choices:
         expected = ", ".join(sorted(choices))

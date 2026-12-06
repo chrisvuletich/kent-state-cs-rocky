@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import os
 import threading
 import time
 import unittest
@@ -21,6 +22,7 @@ from app.inference_queue import (
 from app.main import app as flask_app
 from app.ollama_client import OllamaCallError
 from app.stream_contract import validate_stream
+from rocky_common.reasoning import QWEN4_MODEL
 
 
 # Run from the granite-llm-server directory:
@@ -147,8 +149,73 @@ class FakeOllamaStream:
 
 
 class TestGenerateRoute(unittest.TestCase):
+    @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
+    def test_streamed_calls_wait_for_terminal_stop_and_enforce_parallel_limit(self):
+        fn = {"name": "lookup", "arguments": {"room": 3}}
+        tool = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+        for reason, count, parallel, terminal in [
+            ("stop", 1, False, "completed"), ("stop", 2, True, "completed"),
+            ("length", 1, False, "completed"), ("stop", 2, False, "error"),
+        ]:
+            with self.subTest(reason=reason, count=count, parallel=parallel):
+                frames = [{"message": {"content": "", "tool_calls": [{"function": fn}]}, "done": False}] * count
+                frames.append({"message": {"content": ""}, "done": True, "done_reason": reason})
+                provider = make_ollama_response({})
+                provider.iter_content.return_value = [encode_json(frame) + b"\n" for frame in frames]
+                with (patch.object(granite_main, "ENABLE_STREAMING", True),
+                      patch("app.ollama_client.requests.post", return_value=provider) as post):
+                    result = self.client.post("/generate", buffered=True, json={
+                        **granite_payload(), "model": QWEN4_MODEL, "stream": True, "tools": [tool],
+                        "parallel_tool_calls": parallel})
+                events = decode_ndjson(result)
+                validate_stream(events)
+                self.assertEqual([e["type"] for e in events], ["started", terminal])
+                if terminal == "completed":
+                    self.assertEqual(events[-1]["tool_calls"], [] if reason == "length" else [{"function": fn}] * count)
+                self.assertEqual(json.loads(post.call_args.kwargs["data"])["tools"][0]["function"]["name"], "lookup")
+
+
+    @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
+    def test_buffered_tool_followup_replays_calls_and_matches_results_by_id(self):
+        call = {"type": "function_call", "name": "lookup", "arguments": "{}", "call_id": "call_x"}
+        result = {"type": "function_call_output", "call_id": "call_x", "output": "MAPLE-731"}
+        body = {**granite_payload(), "model": QWEN4_MODEL}
+        body["input"].extend([call, result])
+        with patch("app.ollama_client.requests.post", return_value=make_ollama_response({
+                "done": True, "done_reason": "stop", "message": {"content": "MAPLE-731"}})) as post:
+            response = self.client.post("/generate", json=body)
+            self.assertEqual(response.status_code, 200)
+            native = json.loads(post.call_args.kwargs["data"])
+            self.assertNotIn("tools", native)
+            self.assertEqual(native["messages"][1:], [
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "call_x", "function": {
+                    "index": 0, "name": "lookup", "arguments": {}}}]},
+                {"role": "tool", "tool_name": "lookup", "tool_call_id": "call_x", "content": "MAPLE-731"},
+            ])
+
+    @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
+    def test_buffered_calls_translate_validate_and_discard_truncated_calls(self):
+        tool = {"type": "function", "name": "lookup", "parameters": {"type": "object"}, "strict": False}
+        fn = {"function": {"name": "lookup", "arguments": {"id": 3}, "index": 0}}
+        payload = {**granite_payload(), "model": QWEN4_MODEL, "tools": [tool], "parallel_tool_calls": False}
+        for calls, stop, status in [([fn], "stop", 200), ([fn, fn], "stop", 502),
+                                   ([{"function": {"name": "other", "arguments": {}}}], "stop", 502),
+                                   ([{"function": {"name": "lookup", "arguments": "{"}}], "length", 200)]:
+            with self.subTest(calls=calls, stop=stop):
+                provider = make_ollama_response({"done": True, "done_reason": stop, "message": {
+                    "content": "", "thinking": "private trace", "tool_calls": calls}})
+                with patch("app.ollama_client.requests.post", return_value=provider) as post:
+                    result = self.client.post("/generate", json=payload)
+                self.assertEqual(result.status_code, status)
+                self.assertEqual(json.loads(post.call_args.kwargs["data"])["tools"], [
+                    {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}])
+                self.assertNotIn("private trace", result.get_data(as_text=True))
+                if status == 200:
+                    self.assertEqual(result.json["tool_calls"], [] if stop == "length" else [
+                        {"function": {"name": "lookup", "arguments": {"id": 3}}}])
 
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"OLLAMA_MODEL": "gemma4:latest"}))
         flask_app.config["TESTING"] = True
         self.client = flask_app.test_client()
 
@@ -716,9 +783,9 @@ class TestGenerateRoute(unittest.TestCase):
         self.assertEqual(events[-1]["telemetry"]["queue"]["status"], "not_queued")
         self.assertEqual(events[-1]["metadata"], {
             "source": "ollama",
-            "reasoning_requested": False,
-            "reasoning_applied": False,
-            "reasoning_effort": granite_main.DEFAULT_REASONING_EFFORT,
+            "requested_effort": None,
+            "thinking_present": False,
+            "effective_effort": granite_main.DEFAULT_REASONING_EFFORT,
         })
         call_stream.assert_called_once_with(
             "gemma4:latest",
@@ -1090,11 +1157,13 @@ class TestGenerateRoute(unittest.TestCase):
         end.assert_called_once()
         ticket.release.assert_called_once_with()
 
-    def test_generate_stream_enforces_requested_reasoning_at_termination(self):
+    @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
+    def test_generate_stream_completes_even_without_private_thinking(self):
         payload = granite_payload()
         payload.update({
             "stream": True,
-            "reasoning": {"effort": "medium", "summary": "detailed"},
+            "model": QWEN4_MODEL,
+            "reasoning": {"effort": "low"},
         })
         upstream = FakeOllamaStream(["Answer"], thinking_present=False)
 
@@ -1114,8 +1183,42 @@ class TestGenerateRoute(unittest.TestCase):
 
         events = decode_ndjson(response)
         validate_stream(events)
-        self.assertEqual(events[-1]["type"], "error")
-        self.assertIn("no reasoning output", events[-1]["error"]["message"])
+        self.assertEqual(events[-1]["type"], "completed")
+        self.assertIs(events[-1]["metadata"]["thinking_present"], False)
+
+    def test_qwen_effort_mapping_and_defaults_in_both_transports(self):
+        # Deliberately alternate settings. Neither defaults nor token budgets
+        # may inherit an earlier caller's selection.
+        cases = [("none", False), (None, "high"), ("xhigh", "xhigh"),
+                 ("low", "low"), ("medium", "high"), ("high", "high")]
+        for stream in (False, True):
+            for effort, native in cases:
+                with self.subTest(stream=stream, effort=effort):
+                    payload = {**granite_payload(), "model": QWEN4_MODEL, "stream": stream}
+                    if effort is not None:
+                        payload["reasoning"] = {"effort": effort}
+                    msg = {"content": "BLUE", "thinking": "" if native is False else "private marker"}
+                    frame = {"message": msg, "done": True, "done_reason": "stop"}
+                    provider = make_ollama_response(frame)
+                    provider.iter_content.return_value = [encode_json(frame) + b"\n"]
+                    with (
+                        patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL}),
+                        patch.object(granite_main, "DEFAULT_REASONING_EFFORT", "medium"),
+                        patch.object(granite_main, "ENABLE_STREAMING", True),
+                        patch("app.ollama_client.requests.post", return_value=provider) as post,
+                    ):
+                        result = self.client.post("/generate", json=payload, buffered=True)
+                    self.assertEqual(result.status_code, 200)
+                    outbound = json.loads(post.call_args.kwargs["data"])
+                    self.assertEqual(outbound["think"], native)
+                    self.assertEqual(outbound["options"]["num_ctx"], granite_main.MAX_CONTEXT_TOKENS)
+                    self.assertEqual(outbound["options"]["num_predict"], granite_main.MAX_OUTPUT_TOKENS)
+                    data = decode_ndjson(result)[-1] if stream else result.json
+                    self.assertEqual(data["metadata"], {
+                        "source": "ollama", "requested_effort": effort, "effective_effort": effort or "medium",
+                        "thinking_present": native is not False,
+                    })
+                    self.assertNotIn("private marker", result.get_data(as_text=True))
 
     def test_closing_stream_early_closes_ollama_and_releases_capacity(self):
         payload = granite_payload()
@@ -1188,6 +1291,10 @@ class TestGenerateRoute(unittest.TestCase):
             "supports_image_input": True,
             "generation": {
                 "default_reasoning_effort": granite_main.DEFAULT_REASONING_EFFORT,
+                "supported_reasoning_efforts": [],
+                "supports_buffered_function_calls": False,
+                "supports_function_call_outputs": False,
+                "supports_streaming_function_calls": False,
                 "max_output_tokens": granite_main.MAX_OUTPUT_TOKENS,
                 "max_image_output_tokens": granite_main.MAX_IMAGE_OUTPUT_TOKENS,
                 "max_context_tokens": granite_main.MAX_CONTEXT_TOKENS,
@@ -1208,6 +1315,8 @@ class TestGenerateRoute(unittest.TestCase):
         check.assert_called_once_with(
             response.get_json()["model"],
             require_vision=True,
+            require_thinking=False,
+            require_tools=False,
         )
 
     def test_ready_remains_healthy_while_inference_queue_is_saturated(self):
@@ -1262,13 +1371,14 @@ class TestGenerateRoute(unittest.TestCase):
         self.assertEqual(accepted.status_code, 200)
         check.assert_called_once()
 
+    @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
     @patch("app.ollama_client.requests.post")
     def test_generate_sends_exact_payload_to_ollama_with_reasoning(
         self,
         mock_post
     ):
         mock_response = make_ollama_response({
-            "model": "gemma4:latest",
+            "model": QWEN4_MODEL,
             "done_reason": "stop",
             "prompt_eval_count": 12,
             "eval_count": 8,
@@ -1287,7 +1397,7 @@ class TestGenerateRoute(unittest.TestCase):
         mock_post.return_value = mock_response
 
         granite_payload = {
-            "model": "gemma4:latest",
+            "model": QWEN4_MODEL,
             "input": [
                 {
                     "role": "user",
@@ -1305,13 +1415,12 @@ class TestGenerateRoute(unittest.TestCase):
             "frequency_penalty": 0.5,
             "presence_penalty": 0.8,
             "reasoning": {
-                "effort": "medium",
-                "summary": "detailed"
+                "effort": "medium"
             }
         }
 
         expected_ollama_payload = {
-            "model": "gemma4:latest",
+            "model": QWEN4_MODEL,
             "messages": [
                 {
                     "role": "user",
@@ -1327,7 +1436,7 @@ class TestGenerateRoute(unittest.TestCase):
                 "frequency_penalty": 0.5,
                 "presence_penalty": 0.8
             },
-            "think": "medium"
+            "think": "high"
         }
 
         response = self.client.post(
@@ -1341,7 +1450,7 @@ class TestGenerateRoute(unittest.TestCase):
 
         self.assertEqual(
             response_data["model"],
-            "gemma4:latest"
+            QWEN4_MODEL
         )
         self.assertEqual(
             response_data["output_text"],
@@ -1351,16 +1460,9 @@ class TestGenerateRoute(unittest.TestCase):
         metadata = response_data["metadata"]
 
         self.assertEqual(metadata["source"], "ollama")
-        self.assertTrue(metadata["reasoning_requested"])
-        self.assertTrue(metadata["reasoning_applied"])
-        self.assertEqual(
-            metadata["reasoning_effort"],
-            "medium"
-        )
-        self.assertEqual(
-            metadata["reasoning_summary_requested"],
-            "detailed"
-        )
+        self.assertEqual(metadata["requested_effort"], "medium")
+        self.assertEqual(metadata["effective_effort"], "medium")
+        self.assertTrue(metadata["thinking_present"])
 
         # Raw model thinking must not be returned to the API client.
         self.assertNotIn(
@@ -1376,7 +1478,7 @@ class TestGenerateRoute(unittest.TestCase):
         self.assertEqual(
             telemetry["provider"],
             {
-                "actual_model": "gemma4:latest",
+                "actual_model": QWEN4_MODEL,
                 "stop_reason": "stop",
                 "prompt_eval_count": 12,
                 "eval_count": 8,
@@ -1475,13 +1577,13 @@ class TestGenerateRoute(unittest.TestCase):
         response_data = response.get_json()
 
         self.assertFalse(
-            response_data["metadata"]["reasoning_requested"]
+            response_data["metadata"]["requested_effort"]
         )
         self.assertFalse(
-            response_data["metadata"]["reasoning_applied"]
+            response_data["metadata"]["thinking_present"]
         )
         self.assertEqual(
-            response_data["metadata"]["reasoning_effort"],
+            response_data["metadata"]["effective_effort"],
             granite_main.DEFAULT_REASONING_EFFORT,
         )
 
@@ -1537,12 +1639,13 @@ class TestGenerateRoute(unittest.TestCase):
         mock_post.assert_not_called()
 
     @patch("app.ollama_client.requests.post")
+    @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
     def test_generate_returns_400_and_does_not_call_ollama_for_invalid_reasoning(
         self,
         mock_post
     ):
         invalid_payload = {
-            "model": "gemma4:latest",
+            "model": QWEN4_MODEL,
             "input": [
                 {
                     "role": "user",
@@ -1555,8 +1658,7 @@ class TestGenerateRoute(unittest.TestCase):
                 }
             ],
             "reasoning": {
-                "effort": "extreme",
-                "summary": "detailed"
+                "effort": "extreme"
             }
         }
 
@@ -1581,7 +1683,8 @@ class TestGenerateRoute(unittest.TestCase):
         mock_post.assert_not_called()
 
     @patch("app.ollama_client.requests.post")
-    def test_generate_returns_502_when_reasoning_requested_but_not_returned(
+    @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
+    def test_generate_accepts_answer_without_private_thinking(
         self,
         mock_post
     ):
@@ -1593,7 +1696,7 @@ class TestGenerateRoute(unittest.TestCase):
         mock_post.return_value = mock_response
 
         granite_payload = {
-            "model": "gemma4:latest",
+            "model": QWEN4_MODEL,
             "input": [
                 {
                     "role": "user",
@@ -1606,8 +1709,7 @@ class TestGenerateRoute(unittest.TestCase):
                 }
             ],
             "reasoning": {
-                "effort": "medium",
-                "summary": "detailed"
+                "effort": "low"
             }
         }
 
@@ -1616,25 +1718,17 @@ class TestGenerateRoute(unittest.TestCase):
             json=granite_payload
         )
 
-        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.status_code, 200)
 
         response_data = response.get_json()
 
-        self.assertEqual(
-            response_data["error"]["type"],
-            "model_error"
-        )
-        self.assertIn(
-            "returned no reasoning output",
-            response_data["error"]["message"]
-        )
+        self.assertEqual(response_data["output_text"], "Answer without a thinking field")
+        self.assertIs(response_data["metadata"]["thinking_present"], False)
         self.assertEqual(
             response_data["telemetry"]["model_output_bytes"],
             len(mock_response.content),
         )
 
-        # The request reached Ollama, but Ollama did not fulfill
-        # the reasoning portion of the contract.
         mock_post.assert_called_once()
 
     @patch("app.ollama_client.requests.post")
@@ -1699,6 +1793,7 @@ class TestGenerateRoute(unittest.TestCase):
                     self.assertEqual(json.loads(post.call_args.kwargs["data"])["options"]["num_predict"], 300)
                     ticket.release.assert_called_once()
 
+    @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
     def test_explicit_reasoning_does_not_mask_token_exhaustion_without_thinking_metadata(self):
         for streaming in (False, True):
             with self.subTest(streaming=streaming):
@@ -1713,7 +1808,7 @@ class TestGenerateRoute(unittest.TestCase):
                 ):
                     response = self.client.post("/generate", json={
                         **granite_payload(), "stream": streaming,
-                        "reasoning": {"effort": "medium", "summary": "detailed"},
+                        "model": QWEN4_MODEL, "reasoning": {"effort": "medium"},
                     }, buffered=True)
                 self.assertEqual(response.status_code, 200)
                 if streaming:

@@ -36,11 +36,15 @@ object describing the currently configured capabilities:
       "owned_by": "kent-state",
       "metadata": {
         "default_reasoning_effort": "medium",
+        "supported_reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
         "max_output_tokens": 8192,
         "max_image_output_tokens": 12288,
         "max_context_tokens": 65536,
         "max_context_characters": 262144,
         "supports_streaming": true,
+        "supports_buffered_function_calls": true,
+        "supports_streaming_function_calls": true,
+        "supports_function_call_outputs": true,
         "supports_image_input": true,
         "max_images_per_request": 4,
         "max_image_bytes": 4194304,
@@ -67,14 +71,60 @@ object does not change the required model-list fields.
 
 ## Request fields
 
+When model metadata includes `supports_buffered_function_calls: true`, a buffered
+text request can also include a function definition, for example
+`"tools": [{"type":"function","name":"lookup_room","parameters":{"type":"object","properties":{"course":{"type":"string"}},"required":["course"]}}]`.
+The model may answer normally or return one or more `function_call` items in
+`output`. Each has a name, a unique `call_id`, and JSON-encoded object arguments.
+Function parameters use an object schema. Supported keywords are `type` (one
+type name), `properties`, `required` (distinct string names), `items`,
+`additionalProperties` (boolean or schema), `title`, `description`, and
+`enum`. Unsupported keywords or malformed definitions return a field-specific
+400 before generation. This validates the definition, not the model’s arguments.
+Rocky never executes a function. Validate its name and arguments in your own
+application. Only act on calls from a completed response. Set
+`parallel_tool_calls: false` to allow at most one call, or `tool_choice: "none"`
+to withhold functions. Disabled definitions are still validated, but do not
+consume model context or prevent an image request. Forced choices, strict mode,
+and combining images with active functions or function-call history are not supported.
+
+When model metadata advertises `supports_streaming_function_calls: true`, set
+`stream: true` on the first turn or its follow-up. Text deltas may arrive
+before calls. Rocky sends one complete JSON argument string as a
+`response.function_call_arguments.delta` per call. Do not run a function
+on that event or on `response.output_item.done`: wait for
+`response.completed`, then use its `response.output` just as for buffered
+calls. On `response.incomplete`, `error`, or disconnect, execute nothing.
+
+When `supports_function_call_outputs` is true, submit one string result per
+pending call, using the returned `call_id` (not the item `id`). No new user
+message is needed. For a stored response, send this with the same API key:
+
+```json
+{
+  "model": "model-id-from-v1-models",
+  "previous_response_id": "resp_from_first_turn",
+  "input": [{"type": "function_call_output", "call_id": "call_from_first_turn", "output": "MAPLE-731"}]
+}
+```
+
+For stateless use, set `store: false` on both turns and omit
+`previous_response_id`. Build the second input array from the original user
+message, all items from the first response’s `output` in order, then the result
+items. Resend `tools` only if Qwen should be able to request more calls.
+
 | Field | Type | Required | Description | Default |
 | --- | --- | --- | --- | --- |
 | `model` | string | Yes | Model identifier returned by `GET /v1/models`. | None |
-| `input` | string or array | Yes | A prompt string or an array of `user`, `assistant`, `system`, or `developer` message objects containing text and, when advertised, image blocks. At least one user message is required. | None |
+| `input` | string or array | Yes | A prompt, messages with text or supported image blocks, or the function-call history/results described above. A stored call can be answered with results alone. | None |
+| `tools` | array | No | Function definitions for this request only. | No tools |
+| `tool_choice` | string | No | `auto` with definitions, or `none`. | `auto` with tools; otherwise `none` |
+| `parallel_tool_calls` | boolean | No | Set to `false` to allow at most one proposed call. | `true` with functions enabled |
 | `instructions` | string | No | System-level instructions applied before the input. | None |
 | `temperature` | number | No | Sampling temperature from 0 through 2. | Model default |
 | `top_p` | number | No | Nucleus sampling value from 0 through 1. | Model default |
 | `max_output_tokens` | integer | No | Maximum generated tokens, shared by thinking and visible output. The text ceiling is `metadata.max_output_tokens`; requests containing an image may use `metadata.max_image_output_tokens`. | Applicable advertised ceiling |
+| `reasoning` | object | No | Example: `{"effort":"low"}`. Use an effort listed in `metadata.supported_reasoning_efforts`; omit this field if the list is empty or missing. | Advertised default |
 | `frequency_penalty` | number | No | Frequency penalty from -2 through 2; its effect depends on the deployed model and Ollama runtime. | Model default |
 | `presence_penalty` | number | No | Presence penalty from -2 through 2; its effect depends on the deployed model and Ollama runtime. | Model default |
 | `metadata` | object | No | Application metadata returned with the response, up to 16 KiB when encoded as JSON. | `{}` |
@@ -88,10 +138,14 @@ specific penalty behavior unless it has been verified with the model currently
 returned by `GET /v1/models`. The model metadata identifies these fields under
 `model_dependent_parameters`.
 
-When the built-in chat does not specify a reasoning level, Rocky uses the
-advertised `default_reasoning_effort` (`medium` by default). This value is
-informational for public API clients: `reasoning` and `reasoning_effort` are not
-accepted request fields. The Ollama context window is capped by
+The website and API use `default_reasoning_effort` (normally `medium`) when you
+omit `reasoning`. An override applies only to that request, including streamed
+requests. Send it again on a follow-up if you want to keep it. On the verified
+Qwen 4 model, `none` disables thinking and `medium` and `high` use the same
+native setting. Only the visible answer is returned; reasoning summaries and
+the top-level `reasoning_effort` field are not supported. The SDK-compatible
+`usage.output_tokens_details.reasoning_tokens` value of 0 is a placeholder,
+not a measured thinking-token count. The Ollama context window is capped by
 `max_context_tokens`, which is also server-managed rather than a request field.
 `max_context_characters` is a separate application-level request and
 conversation-history guard, not a tokenizer count.
@@ -123,7 +177,7 @@ For multiple messages, `content` can be a string or a list of text blocks:
 }
 ```
 
-Tools, uploaded file IDs, remote image URLs, structured output, audio, and video
+Hosted tools, uploaded file IDs, remote image URLs, structured output, audio, and video
 are not part of Rocky's current contract. Unsupported parameters and content
 types return a 400 error instead of being silently ignored.
 

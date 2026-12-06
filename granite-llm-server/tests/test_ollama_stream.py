@@ -68,6 +68,19 @@ def successful_body(*, include_thinking=False):
 
 
 class OllamaStreamingClientTests(unittest.TestCase):
+    def test_text_only_stream_rejects_call_before_emitting_its_text(self):
+        for text in ("", "partial answer"):
+            for done in (True, False):
+                with self.subTest(text=text, done=done):
+                    frame = {"message": {"content": text, "tool_calls": [{"function": {"name": "lookup"}}]}, "done": done}
+                    response = FakeStreamingResponse([encode_event(frame)])
+                    with patch.object(ollama_client.requests, "post", return_value=response):
+                        stream = call_ollama_chat_stream("model", [])
+                        with self.assertRaises(OllamaCallError) as caught:
+                            next(iter(stream))
+                    self.assertEqual(caught.exception.kind, "invalid_response")
+                    self.assertEqual(response.close_calls, 1)
+
     def test_length_reason_does_not_excuse_missing_done_or_malformed_content(self):
         for frame in (
             {"message": {"content": ""}, "done": False, "done_reason": "length"},
@@ -126,6 +139,19 @@ class OllamaStreamingClientTests(unittest.TestCase):
                 "gemma4:latest",
                 require_vision=True,
             ))
+
+    def test_readiness_requires_thinking_and_any_other_enabled_capabilities(self):
+        details = Mock()
+        with patch.object(ollama_client.requests, "post", return_value=details):
+            for caps, vision, expected in [
+                (["vision"], False, False), (["thinking"], False, False),
+                (["thinking", "tools"], False, True), (["thinking", "tools", "vision"], True, True),
+            ]:
+                with self.subTest(caps=caps, vision=vision):
+                    details.json.return_value = {"capabilities": caps}
+                    self.assertEqual(ollama_client.check_ollama_readiness(
+                        "model", require_vision=vision, require_thinking=True, require_tools=True,
+                    ), expected)
 
     def test_streams_split_utf8_chunks_and_collects_final_telemetry(self):
         body = successful_body(include_thinking=True)

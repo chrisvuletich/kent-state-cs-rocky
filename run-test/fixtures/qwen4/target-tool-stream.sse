@@ -1,0 +1,22 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_example","created_at":1796515200,"model":"rocky-contract-model","object":"response","output":[],"parallel_tool_calls":true,"tool_choice":"auto","tools":[{"type":"function","name":"lookup_room","description":"Return the room code for a fictional course.","parameters":{"type":"object","properties":{"course":{"type":"string"}},"required":["course"],"additionalProperties":false},"strict":false}],"reasoning":{"effort":"none"},"status":"in_progress"},"sequence_number":0}
+
+event: response.in_progress
+data: {"type":"response.in_progress","response":{"id":"resp_example","created_at":1796515200,"model":"rocky-contract-model","object":"response","output":[],"parallel_tool_calls":true,"tool_choice":"auto","tools":[{"type":"function","name":"lookup_room","description":"Return the room code for a fictional course.","parameters":{"type":"object","properties":{"course":{"type":"string"}},"required":["course"],"additionalProperties":false},"strict":false}],"reasoning":{"effort":"none"},"status":"in_progress"},"sequence_number":1}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_example","call_id":"call_example","name":"lookup_room","arguments":"","status":"in_progress"},"sequence_number":2}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_example","output_index":0,"delta":"{\"course\":\"DEMO-101\"}","sequence_number":3}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","item_id":"fc_example","output_index":0,"name":"lookup_room","arguments":"{\"course\":\"DEMO-101\"}","sequence_number":4}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_example","call_id":"call_example","name":"lookup_room","arguments":"{\"course\":\"DEMO-101\"}","status":"completed"},"sequence_number":5}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_example","created_at":1796515200,"model":"rocky-contract-model","object":"response","output":[{"type":"function_call","id":"fc_example","call_id":"call_example","name":"lookup_room","arguments":"{\"course\":\"DEMO-101\"}","status":"completed"}],"parallel_tool_calls":true,"tool_choice":"auto","tools":[{"type":"function","name":"lookup_room","description":"Return the room code for a fictional course.","parameters":{"type":"object","properties":{"course":{"type":"string"}},"required":["course"],"additionalProperties":false},"strict":false}],"reasoning":{"effort":"none"},"status":"completed","usage":{"input_tokens":200,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":32,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":232}},"sequence_number":6}
+
+

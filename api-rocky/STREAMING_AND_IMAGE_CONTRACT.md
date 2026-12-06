@@ -18,6 +18,10 @@ The public shape follows the OpenAI Responses API's documented SSE and
 
 ## Public successful text stream
 
+This section describes text-only requests. For optional streamed function calls,
+including call-only responses with no text item, see the
+[function stream contract](FUNCTION_CALLING_AND_REASONING_CONTRACT.md#streaming-contract-phase-4).
+
 `POST /v1/responses` with `stream: true` returns
 `Content-Type: text/event-stream`. Each frame has matching `event` and payload
 `type` values:

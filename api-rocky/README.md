@@ -61,6 +61,18 @@ gate, and SDK compatibility tests cover each advertised inference path. See
 and Granite must enable the corresponding rollout flag. Both features remain
 disabled by default.
 
+Per-request reasoning is enabled for the verified Qwen 4 inference tag. With
+either transport, pass e.g. `"reasoning": {"effort": "low"}` or omit the object
+to use the configured default. Discover supported efforts in
+`/v1/models` metadata. When `supports_buffered_function_calls` is true,
+buffered text requests may supply custom functions. Rocky returns proposed
+calls; it does not execute them. When `supports_function_call_outputs` is true,
+send results with the same key and `previous_response_id`, or replay the full
+exchange for stateless calls. If `supports_streaming_function_calls` is true,
+either turn can stream. Dispatch functions only from the final
+`response.completed` output. For the mapping, wire contract and measured Granite fixtures, see
+[`FUNCTION_CALLING_AND_REASONING_CONTRACT.md`](FUNCTION_CALLING_AND_REASONING_CONTRACT.md).
+
 ## Request rate limits
 
 Rocky applies separate per-key, fixed-minute request limits to

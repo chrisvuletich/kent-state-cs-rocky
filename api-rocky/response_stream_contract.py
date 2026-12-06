@@ -27,7 +27,8 @@ TEXT_STREAM_SUFFIX = (
     "response.completed",
 )
 TEXT_STREAM_EVENT_TYPES = frozenset(
-    (*TEXT_STREAM_PREFIX, TEXT_STREAM_DELTA, *TEXT_STREAM_SUFFIX, "response.incomplete", TEXT_STREAM_ERROR)
+    (*TEXT_STREAM_PREFIX, TEXT_STREAM_DELTA, *TEXT_STREAM_SUFFIX, "response.incomplete", TEXT_STREAM_ERROR,
+     "response.function_call_arguments.delta", "response.function_call_arguments.done")
 )
 
 
@@ -45,7 +46,16 @@ def encode_sse_event(event: Mapping[str, object]) -> str:
     return f"event: {event_type}\ndata: {payload}\n\n"
 
 
-def build_text_stream_prefix(response_id, item_id, created_at, model):
+def response_tool_settings(request_body):
+    tools = request_body.get("tools", [])
+    return {
+        "tools": tools,
+        "tool_choice": request_body.get("tool_choice", "auto" if tools else "none"),
+        "parallel_tool_calls": request_body.get("parallel_tool_calls", bool(tools)),
+    }
+
+
+def build_text_stream_prefix(response_id, item_id, created_at, model, *, reasoning=None, request_body=None):
     """Build the four fixed events that precede text deltas."""
     in_progress_response = {
         "id": response_id,
@@ -53,11 +63,11 @@ def build_text_stream_prefix(response_id, item_id, created_at, model):
         "model": model,
         "object": "response",
         "output": [],
-        "parallel_tool_calls": False,
-        "tool_choice": "none",
-        "tools": [],
+        **response_tool_settings(request_body or {}),
         "status": "in_progress",
     }
+    if reasoning is not None:
+        in_progress_response["reasoning"] = reasoning
     return [
         {
             "type": "response.created",
@@ -127,9 +137,9 @@ def build_text_stream_suffix(final_response, item_id, output_text, sequence_numb
         "content": [completed_part],
     }
     response = dict(final_response)
-    response["output"] = [completed_item]
+    response["output"] = [completed_item if item["type"] == "message" else item for item in final_response["output"]]
     response["output_text"] = output_text
-    return [
+    events = [
         {
             "type": "response.output_text.done",
             "sequence_number": sequence_number,
@@ -153,12 +163,24 @@ def build_text_stream_suffix(final_response, item_id, output_text, sequence_numb
             "output_index": 0,
             "item": completed_item,
         },
-        {
-            "type": f"response.{status}",
-            "sequence_number": sequence_number + 3,
-            "response": response,
-        },
     ]
+    if not any(item["type"] == "message" for item in response["output"]):
+        events = []
+    for index, item in enumerate(response["output"]):
+        if item["type"] != "function_call":
+            continue
+        common = {"output_index": index, "item_id": item["id"]}
+        events.extend([
+            {"type": "response.output_item.added", "output_index": index,
+             "item": {**item, "arguments": "", "status": "in_progress"}},
+            {"type": "response.function_call_arguments.delta", **common, "delta": item["arguments"]},
+            {"type": "response.function_call_arguments.done", **common, "name": item["name"], "arguments": item["arguments"]},
+            {"type": "response.output_item.done", "output_index": index, "item": item},
+        ])
+    events.append({"type": f"response.{status}", "response": response})
+    for offset, event in enumerate(events):
+        event["sequence_number"] = sequence_number + offset
+    return events
 
 
 def build_stream_error_event(message, code, sequence_number):

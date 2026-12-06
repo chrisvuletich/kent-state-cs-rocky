@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 from uuid import uuid4
 import time
 import sys
+from threading import Lock
+from concurrent.futures import Future
 
 from flask import Flask, g, request, jsonify, Response
 import requests
@@ -40,6 +42,7 @@ from granite_stream_client import (
     open_granite_stream,
 )
 from response_stream_contract import (
+    response_tool_settings,
     SSE_CONTENT_TYPE,
     SSE_RESPONSE_HEADERS,
     build_stream_error_event,
@@ -61,6 +64,11 @@ except Exception:  # pragma: no cover - optional dependency
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY_ROOT))
 from rocky_common.course_keys import key_is_active
+from rocky_common.function_tools import ToolError, active_tools, compact, validated_calls
+from rocky_common.tool_history import is_tool_item, validate_item, validate_sequence
+from rocky_common.reasoning import (
+    ReasoningError, default_efforts, ollama_think, requested_effort, supported_efforts,
+)
 
 SERVICE_ROOT = Path(__file__).resolve().parent
 load_dotenv(REPOSITORY_ROOT / ".env", override=False)
@@ -229,7 +237,7 @@ MAX_CONTEXT_CHARS = _env_int("ROCKY_MAX_CONTEXT_CHARS", 262144, minimum=1)
 DEFAULT_REASONING_EFFORT = _env_choice(
     "ROCKY_DEFAULT_REASONING_EFFORT",
     "medium",
-    {"low", "medium", "high", "max"},
+    default_efforts(INFERENCE_MODEL),
 )
 if MAX_IMAGE_OUTPUT_TOKENS < MAX_OUTPUT_TOKENS:
     raise RuntimeError(
@@ -703,18 +711,33 @@ def is_sensitive_field_name(value):
     )
 
 
-def redact_structured_secrets(value):
+def redact_tool_json(text, *, arguments):
+    try:
+        parsed = json.loads(text)
+        if not isinstance(parsed, (dict, list)):
+            return "[REDACTED]" if arguments else text
+        safe = redact_structured_secrets(parsed, tool_items=False)
+        return compact(safe)
+    except (ValueError, RecursionError):
+        return "[REDACTED]" if arguments or text.lstrip().startswith(("{", "[")) else text
+
+
+def redact_structured_secrets(value, *, tool_items=True):
     if isinstance(value, dict):
-        return {
-            str(key): (
-                "[REDACTED]"
-                if is_sensitive_field_name(key)
-                else redact_structured_secrets(item)
-            )
-            for key, item in value.items()
-        }
+        safe = {}
+        for key, item in value.items():
+            if is_sensitive_field_name(key):
+                item = "[REDACTED]"
+            elif tool_items and isinstance(item, str) and (value.get("type"), key) in (
+                ("function_call", "arguments"), ("function_call_output", "output"),
+            ):
+                item = redact_tool_json(item, arguments=key == "arguments")
+            else:
+                item = redact_structured_secrets(item, tool_items=tool_items)
+            safe[str(key)] = item
+        return safe
     if isinstance(value, list):
-        return [redact_structured_secrets(item) for item in value]
+        return [redact_structured_secrets(item, tool_items=tool_items) for item in value]
     return value
 
 
@@ -966,6 +989,10 @@ def generation_policy_capabilities():
     """Return generation limits that must match the Granite bridge."""
     return {
         "default_reasoning_effort": DEFAULT_REASONING_EFFORT,
+        "supported_reasoning_efforts": supported_efforts(INFERENCE_MODEL),
+        "supports_buffered_function_calls": bool(supported_efforts(INFERENCE_MODEL)),
+        "supports_function_call_outputs": bool(supported_efforts(INFERENCE_MODEL)),
+        "supports_streaming_function_calls": bool(supported_efforts(INFERENCE_MODEL)) and ENABLE_STREAMING,
         "max_context_tokens": MAX_CONTEXT_TOKENS,
         "max_output_tokens": MAX_OUTPUT_TOKENS,
         "max_image_output_tokens": MAX_IMAGE_OUTPUT_TOKENS,
@@ -1233,16 +1260,79 @@ def health():
     return jsonify({"ok": True, "service": "api-rocky"}), 200
 
 
+def fetch_granite_readiness():
+    headers = {"X-Rocky-Granite-Token": GRANITE_AUTH_TOKEN} if GRANITE_AUTH_TOKEN else {}
+    response = requests.get(GRANITE_READY_URL, headers=headers, timeout=READINESS_TIMEOUT_SECONDS)
+    try:
+        payload = response.json()
+    except (TypeError, ValueError):
+        payload = {}
+    return response.status_code, payload if isinstance(payload, dict) else {}
+
+
+def bridge_feature_report(bridge):
+    caps = bridge.get("capabilities")
+    caps = caps if isinstance(caps, dict) else {}
+    generation = caps.get("generation")
+    limits = caps.get("image_limits")
+    generation = generation if isinstance(generation, dict) else None
+    limits = limits if isinstance(limits, dict) else None
+    streaming = caps.get("supports_streaming") is True
+    images = caps.get("supports_image_input") is True
+    generation_matches = generation == generation_policy_capabilities()
+    limits_match = (isinstance(limits, dict) and all(type(v) is int for v in limits.values())
+                    and limits == image_limit_capabilities())
+    model = bridge.get("model")
+    model = model.strip() if isinstance(model, str) and model.strip() else None
+    return {
+        "model": model,
+        "matches": (model == INFERENCE_MODEL and generation_matches and (not ENABLE_STREAMING or streaming)
+                    and (not ENABLE_IMAGE_INPUT or (images and limits_match))),
+        "streaming": {"rocky_enabled": ENABLE_STREAMING, "granite_enabled": streaming},
+        "image_input": {"rocky_enabled": ENABLE_IMAGE_INPUT, "granite_enabled": images, "limits_match": limits_match,
+                        "rocky_limits": image_limit_capabilities(), "granite_limits": limits},
+        "generation": {"configuration_matches": generation_matches, "rocky": generation_policy_capabilities(),
+                       "granite": generation},
+    }
+
+
+# Only discovery uses this cache. /ready always probes the bridge directly.
+DISCOVERY_TTL_SECONDS = 5
+_discovery_lock = Lock()
+_discovery_valid_until = 0.0
+_discovery_inflight = None
+
+
+def discovery_bridge_ready():
+    global _discovery_valid_until, _discovery_inflight
+    with _discovery_lock:
+        if time.monotonic() < _discovery_valid_until:
+            return True
+        pending = _discovery_inflight
+        if pending is None:
+            _discovery_inflight = Future()
+    if pending is not None:
+        return pending.result()
+
+    matched = False
+    try:
+        status, bridge = fetch_granite_readiness()
+        matched = status == 200 and bridge_feature_report(bridge)["matches"]
+    except requests.RequestException:
+        pass
+    finally:
+        with _discovery_lock:
+            if matched:
+                _discovery_valid_until = time.monotonic() + DISCOVERY_TTL_SECONDS
+            _discovery_inflight.set_result(matched)
+            _discovery_inflight = None
+    return matched
+
+
 @app.route("/ready", methods=["GET"])
 def ready():
     dependencies = {"database": False, "granite": False}
-    granite_model = None
-    granite_supports_streaming = False
-    granite_supports_image_input = False
-    granite_generation_policy = None
-    granite_generation_policy_matches = False
-    granite_image_limits = None
-    granite_image_limits_match = False
+    features = bridge_feature_report({})
     granite_queue = None
     granite_queue_configuration_matches_expected = False
     granite_timeouts = None
@@ -1255,18 +1345,7 @@ def ready():
         app.logger.warning("readiness.database_unavailable")
 
     try:
-        headers = {}
-        if GRANITE_AUTH_TOKEN:
-            headers["X-Rocky-Granite-Token"] = GRANITE_AUTH_TOKEN
-        granite_response = requests.get(
-            GRANITE_READY_URL,
-            headers=headers,
-            timeout=READINESS_TIMEOUT_SECONDS,
-        )
-        try:
-            granite_payload = granite_response.json()
-        except (TypeError, ValueError):
-            granite_payload = {}
+        granite_status, granite_payload = fetch_granite_readiness()
         if isinstance(granite_payload, dict):
             granite_queue = granite_queue_snapshot(granite_payload)
             granite_queue_configuration_matches_expected = (
@@ -1276,49 +1355,12 @@ def ready():
             granite_timeouts_match = (
                 granite_timeouts == expected_granite_timeout_snapshot()
             )
-            reported_model = granite_payload.get("model")
-            if isinstance(reported_model, str) and reported_model.strip():
-                granite_model = reported_model.strip()
-            granite_capabilities = granite_payload.get("capabilities")
-            granite_supports_streaming = (
-                isinstance(granite_capabilities, dict)
-                and granite_capabilities.get("supports_streaming") is True
-            )
-            granite_supports_image_input = (
-                isinstance(granite_capabilities, dict)
-                and granite_capabilities.get("supports_image_input") is True
-            )
-            if isinstance(granite_capabilities, dict):
-                candidate_generation = granite_capabilities.get("generation")
-                if isinstance(candidate_generation, dict):
-                    granite_generation_policy = candidate_generation
-                    granite_generation_policy_matches = (
-                        candidate_generation == generation_policy_capabilities()
-                    )
-                candidate_limits = granite_capabilities.get("image_limits")
-                if isinstance(candidate_limits, dict):
-                    granite_image_limits = candidate_limits
-                    granite_image_limits_match = (
-                        all(
-                            isinstance(value, int) and not isinstance(value, bool)
-                            for value in candidate_limits.values()
-                        )
-                        and candidate_limits == image_limit_capabilities()
-                    )
+            features = bridge_feature_report(granite_payload)
         dependencies["granite"] = (
-            granite_response.status_code == 200
-            and granite_model == INFERENCE_MODEL
+            granite_status == 200
+            and features["matches"]
             and granite_queue_configuration_matches_expected
             and granite_timeouts_match
-            and granite_generation_policy_matches
-            and (not ENABLE_STREAMING or granite_supports_streaming)
-            and (
-                not ENABLE_IMAGE_INPUT
-                or (
-                    granite_supports_image_input
-                    and granite_image_limits_match
-                )
-            )
         )
     except requests.RequestException:
         pass
@@ -1332,24 +1374,11 @@ def ready():
         "models": {
             "public": PUBLIC_MODEL,
             "inference": INFERENCE_MODEL,
-            "granite": granite_model,
+            "granite": features["model"],
         },
-        "streaming": {
-            "rocky_enabled": ENABLE_STREAMING,
-            "granite_enabled": granite_supports_streaming,
-        },
-        "image_input": {
-            "rocky_enabled": ENABLE_IMAGE_INPUT,
-            "granite_enabled": granite_supports_image_input,
-            "limits_match": granite_image_limits_match,
-            "rocky_limits": image_limit_capabilities(),
-            "granite_limits": granite_image_limits,
-        },
-        "generation": {
-            "configuration_matches": granite_generation_policy_matches,
-            "rocky": generation_policy_capabilities(),
-            "granite": granite_generation_policy,
-        },
+        "streaming": features["streaming"],
+        "image_input": features["image_input"],
+        "generation": features["generation"],
         "queue": granite_queue,
         "queue_configuration_matches": granite_queue_configuration_matches_expected,
         "timeouts": {
@@ -1433,6 +1462,15 @@ def list_models():
     )
     if rate_limit_response is not None:
         return rate_limit_response
+
+    # Don't tell clients overrides work if only Rocky has been upgraded.
+    if supported_efforts(INFERENCE_MODEL) and not discovery_bridge_ready():
+        return terminal_telemetry_json(
+            interaction,
+            api_error("Model capabilities are temporarily unavailable.",
+                      error_type="server_error", code="model_not_ready"),
+            503, "failed", error_stage="granite", error_type="model_not_ready",
+        )
 
     return terminal_telemetry_json(
         interaction,
@@ -1533,7 +1571,7 @@ def request_too_large(_error):
     )
 
 
-def telemetry_model_fields(request_body, model_metrics):
+def telemetry_model_fields(request_body, model_metrics, metadata=None):
     metrics = sanitize_model_metrics(model_metrics)
     input_tokens = metrics.get("prompt_eval_count", 0)
     output_tokens = metrics.get("eval_count", 0)
@@ -1559,6 +1597,17 @@ def telemetry_model_fields(request_body, model_metrics):
     }
     if isinstance(metrics.get("queue"), dict):
         fields["queue"] = metrics["queue"]
+    # Never persist arbitrary bridge metadata or treat a missing observation as false.
+    if isinstance(metadata, dict):
+        effort = metadata.get("effective_effort")
+        observed = metadata.get("thinking_present")
+        if effort in default_efforts(INFERENCE_MODEL) and isinstance(observed, bool):
+            fields["reasoning"] = {
+                "requested_effort": request_body.get("reasoning", {}).get("effort"),
+                "effective_effort": effort,
+                "ollama_think": ollama_think(INFERENCE_MODEL, effort),
+                "thinking_present": observed,
+            }
     return fields
 
 
@@ -1733,6 +1782,12 @@ def rocky_api():
         )
 
     use_web_history = should_use_web_history(request_body, key_doc)
+    if use_web_history and (active_tools(request_body, INFERENCE_MODEL) or
+            (isinstance(request_body.get("input"), list) and any(map(is_tool_item, request_body["input"])))):
+        return terminal_telemetry_json(
+            interaction, api_error("Use the public API for function calls.", param="input", code="unsupported_parameter"),
+            400, "rejected", error_stage="validation", error_type="invalid_request",
+        )
     store_response = should_store_response(request_body)
     chat_user_context = None
     user_id = None
@@ -1978,9 +2033,9 @@ def rocky_api():
         response_payload = build_response_payload(
             assistant_reply,
             request_body,
-            response.get("metadata", {}),
             model_metrics,
         )
+        append_response_calls(response_payload, response.get("tool_calls", []))
         if previous_response_id:
             response_payload["previous_response_id"] = previous_response_id
         if conversation_id is not None:
@@ -2001,9 +2056,15 @@ def rocky_api():
                     *retained_history,
                     *current_messages,
                     *([assistant_context_message] if assistant_reply.strip() else []),
+                    *(item for item in response_payload["output"] if is_tool_item(item)),
                 ],
             )
             response_context_saved = True
+    except ToolError as error:
+        return terminal_telemetry_json(
+            interaction, api_error(str(error), param=error.param, code="invalid_value"),
+            400, "rejected", error_stage="validation", error_type="invalid_request",
+        )
     except Exception as error:
         for message_id in (user_message_id, assistant_message_id):
             if not message_id:
@@ -2093,6 +2154,7 @@ def rocky_api():
         additional_fields=telemetry_model_fields(
             request_body,
             model_metrics,
+            response.get("metadata"),
         ),
         required_logging_failure_handler=compensate_required_logging_failure,
         required_logging_failure_fields=required_logging_failure_fields,
@@ -2270,6 +2332,10 @@ def validate_public_request(request_body, validated_images=None):
         "model",
         "presence_penalty",
         "previous_response_id",
+        "reasoning",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
         "store",
         "stream",
         "temperature",
@@ -2293,6 +2359,17 @@ def validate_public_request(request_body, validated_images=None):
             "model_not_found",
         )
 
+    try:
+        requested_effort(request_body, INFERENCE_MODEL)
+    except ReasoningError as error:
+        return invalid(str(error), error.param, error.code)
+    try:
+        functions = active_tools(request_body, INFERENCE_MODEL)
+    except ToolError as error:
+        return invalid(str(error), error.param)
+    if functions and "conversation_id" in request_body:
+        return invalid("Functions are not supported in website conversations.", "conversation_id")
+
     input_value = request_body.get("input")
     if isinstance(input_value, str):
         if not input_value.strip():
@@ -2307,8 +2384,15 @@ def validate_public_request(request_body, validated_images=None):
             message_param = f"input[{message_index}]"
             if not isinstance(message, dict):
                 return invalid("Each input item must be an object.", message_param)
+            if is_tool_item(message):
+                try:
+                    validate_item(message, message_param)
+                except ToolError as error:
+                    return invalid(str(error), error.param)
+                input_character_count += len(compact(message))
+                continue
             role = message.get("role", "user")
-            if role not in {"user", "assistant", "system", "developer"}:
+            if role not in ("user", "assistant", "system", "developer"):
                 return invalid(
                     f"Unsupported input role '{role}'.",
                     f"{message_param}.role",
@@ -2349,7 +2433,7 @@ def validate_public_request(request_body, validated_images=None):
                 if not isinstance(text, str) or not text.strip():
                     return invalid("Text content must not be empty.", f"{block_param}.text")
                 input_character_count += len(text)
-        if not user_message_present:
+        if not user_message_present and not (request_body.get("previous_response_id") and any(map(is_tool_item, input_value))):
             return invalid("input must contain at least one user message.", "input")
     else:
         return invalid(
@@ -2366,6 +2450,8 @@ def validate_public_request(request_body, validated_images=None):
             return invalid(error.message, error.param, error.code)
         if isinstance(validated_images, list):
             validated_images.extend(images)
+    if images and functions:
+        return invalid("Functions with images are not supported.", "tools")
 
     instructions = request_body.get("instructions")
     if instructions is not None and (
@@ -2373,6 +2459,8 @@ def validate_public_request(request_body, validated_images=None):
     ):
         return invalid("instructions must be a non-empty string.", "instructions")
     input_character_count += len(instructions) if isinstance(instructions, str) else 0
+    if functions:
+        input_character_count += len(compact(functions))
     if input_character_count > MAX_CONTEXT_CHARS:
         return invalid(
             f"Current input exceeds the {MAX_CONTEXT_CHARS}-character context limit.",
@@ -2705,7 +2793,7 @@ def delete_response_context(response_id, owner_scope):
 def message_character_count(message):
     if not isinstance(message, dict):
         return 0
-    return len(extract_message_content_text(message.get("content")))
+    return len(compact(message)) if is_tool_item(message) else len(extract_message_content_text(message.get("content")))
 
 
 def message_image_usage(message):
@@ -2774,7 +2862,7 @@ def messages_contain_images(messages):
     )
 
 
-def bounded_history_messages(history_messages, current_messages, instructions=None):
+def bounded_history_messages(history_messages, current_messages, instructions=None, reserved_chars=0):
     history = history_messages if isinstance(history_messages, list) else []
     original_history_count = len(history)
     if not ENABLE_IMAGE_INPUT:
@@ -2782,7 +2870,7 @@ def bounded_history_messages(history_messages, current_messages, instructions=No
     current_size = sum(message_character_count(message) for message in current_messages)
     if isinstance(instructions, str):
         current_size += len(instructions)
-    remaining = max(0, MAX_CONTEXT_CHARS - current_size)
+    remaining = max(0, MAX_CONTEXT_CHARS - current_size - reserved_chars)
     current_image_count = 0
     current_image_bytes = 0
     current_image_pixels = 0
@@ -2819,6 +2907,10 @@ def bounded_history_messages(history_messages, current_messages, instructions=No
         remaining_image_pixels -= image_pixels
 
     selected = list(reversed(selected_reversed))
+    # Trim a partially retained tool turn as a unit, including its parent prompt.
+    if len(selected) < len(history) and any(map(is_tool_item, selected)):
+        start = next((i for i, msg in enumerate(selected) if msg.get("role") == "user"), len(selected))
+        selected = selected[start:]
     return selected, original_history_count - len(selected)
 
 def should_store_response(request_body):
@@ -3170,6 +3262,9 @@ def normalize_input_messages(input_value, validated_images=None):
     for message_index, message in enumerate(input_value):
         if not isinstance(message, dict):
             continue
+        if is_tool_item(message):
+            normalized_messages.append(dict(message))
+            continue
         role = str(message.get("role") or "user").strip().lower()
         if role not in {"user", "assistant", "system", "developer"}:
             continue
@@ -3237,12 +3332,26 @@ def build_granite_payload_with_context(
         if not isinstance(instructions, str) or not instructions.strip():
             return None, [], 0, []
 
+    history = history_messages or []
+    functions = active_tools(request_body, INFERENCE_MODEL)
+    tool_history = any(map(is_tool_item, history)) or any(map(is_tool_item, current_messages))
+    if tool_history:
+        if not supported_efforts(INFERENCE_MODEL) or request_body.get("conversation_id"):
+            raise ToolError("input", "Function history requires Qwen API requests.")
+        if request_body.get("previous_response_id") and any(m.get("type") == "function_call" for m in current_messages):
+            raise ToolError("input", "Do not introduce replayed calls when continuing a stored response.")
+        validate_sequence([*history, *current_messages])
     retained_history, omitted_history_count = bounded_history_messages(
         history_messages,
         current_messages,
         instructions=instructions,
+        reserved_chars=len(compact(functions)) if functions else 0,
     )
     input_messages = [*retained_history, *current_messages]
+    if tool_history:
+        validate_sequence(input_messages)
+    if (tool_history or functions) and messages_contain_images(input_messages):
+        raise ToolError("tools", "Functions with image history are not supported.")
     if isinstance(instructions, str):
         input_messages.insert(0, {
             "role": "system",
@@ -3262,9 +3371,14 @@ def build_granite_payload_with_context(
         ),
     }
 
+    if functions:
+        payload["tools"] = functions
     for option in (
         "frequency_penalty",
         "presence_penalty",
+        "reasoning",
+        "tool_choice",
+        "parallel_tool_calls",
         "temperature",
         "top_p",
     ):
@@ -3281,10 +3395,40 @@ def _build_granite_payload(request_body):
     return payload
 
 
+def public_reasoning(request_body):
+    if supported_efforts(INFERENCE_MODEL):
+        return {"effort": request_body.get("reasoning", {}).get("effort", DEFAULT_REASONING_EFFORT)}
+    return None
+
+
+def bridge_reasoning_matches(request_body, metadata):
+    """An older or differently configured bridge must not confirm an unapplied effort."""
+    expected = public_reasoning(request_body)
+    return expected is None or (
+        isinstance(metadata, dict)
+        and metadata.get("effective_effort") == expected["effort"]
+        and "requested_effort" in metadata
+        and metadata["requested_effort"] == request_body.get("reasoning", {}).get("effort")
+        and isinstance(metadata.get("thinking_present"), bool)
+    )
+
+
+def append_response_calls(payload, calls):
+    if calls and not payload["output_text"].strip():
+        payload["output"] = []
+        payload["output_text"] = ""
+    for call in calls:
+        fn = call["function"]
+        payload["output"].append({
+            "type": "function_call", "status": "completed",
+            "id": f"fc_{uuid4().hex}", "call_id": f"call_{uuid4().hex}",
+            "name": fn["name"], "arguments": compact(fn["arguments"]),
+        })
+
+
 def build_response_payload(
     output_text,
     request_body,
-    metadata,
     model_metrics,
     *,
     response_id=None,
@@ -3304,9 +3448,7 @@ def build_response_payload(
         "created_at": int(time.time()) if created_at is None else created_at,
         "status": status,
         "model": PUBLIC_MODEL,
-        "parallel_tool_calls": False,
-        "tool_choice": "none",
-        "tools": [],
+        **response_tool_settings(request_body or {}),
         "output": [{
             "id": message_id,
             "type": "message",
@@ -3341,6 +3483,8 @@ def build_response_payload(
         payload["incomplete_details"] = {"reason": "max_output_tokens"}
 
     if isinstance(request_body, dict):
+        if (reasoning := public_reasoning(request_body)) is not None:
+            payload["reasoning"] = reasoning
         for field in ("max_output_tokens", "temperature", "top_p"):
             if field in request_body:
                 payload[field] = request_body[field]
@@ -3377,6 +3521,18 @@ def model_failure(error_type, metrics=None, message=None):
         "error_type": error_type,
         "_telemetry": metrics or {},
     }
+
+
+def completed_tool_calls(reply, tools, parallel, stop_reason):
+    # An older bridge may silently ignore definitions; require its acknowledgement.
+    raw = reply.get("tool_calls") if tools else reply.get("tool_calls", [])
+    if not isinstance(raw, list):
+        raise ToolError("tool_calls", "Expected a list of calls.")
+    if stop_reason == "length":
+        return []  # Truncated proposals are never actionable.
+    if raw and stop_reason != "stop":
+        raise ToolError("tool_calls", "Unfinished calls.")
+    return validated_calls(raw, tools, parallel)
 
 
 def request_ai(request_body, *, normalized=False):
@@ -3434,12 +3590,21 @@ def request_ai(request_body, *, normalized=False):
         return model_failure(error_type, model_metrics, message=safe_message)
 
     output_text = data.get("output_text")
+    if not bridge_reasoning_matches(payload, data.get("metadata")):
+        return model_failure("bad_response", model_metrics)
+    try:
+        tools = active_tools(payload, INFERENCE_MODEL)
+        calls = completed_tool_calls(data, tools, payload.get("parallel_tool_calls", True), model_metrics.get("stop_reason"))
+    except ToolError:
+        return model_failure("bad_response", model_metrics)
     if not isinstance(output_text, str) or (
-        not output_text.strip() and model_metrics.get("stop_reason") != "length"
+        not output_text.strip() and not calls and model_metrics.get("stop_reason") != "length"
     ):
         return model_failure("bad_response", model_metrics)
 
     result = dict(data)
+    if calls or "tool_calls" in result:
+        result["tool_calls"] = calls
     result.pop("telemetry", None)
     result["_telemetry"] = model_metrics
     return result
@@ -3543,6 +3708,7 @@ class PublicResponseStream:
     ):
         self.granite_stream = granite_stream
         self.request_body = request_body
+        self.tools = active_tools(request_body, INFERENCE_MODEL)
         self.interaction = interaction
         self.current_messages = current_messages
         self.retained_history = retained_history
@@ -3649,7 +3815,13 @@ class PublicResponseStream:
         })
         assistant_reply = self.output_text
         incomplete = self.model_metrics.get("stop_reason") == "length"
-        if not assistant_reply.strip() and not incomplete:
+        try:
+            calls = completed_tool_calls(terminal_event, self.tools, self.request_body.get("parallel_tool_calls", True),
+                                         self.model_metrics.get("stop_reason"))
+        except ToolError as error:
+            raise PublicStreamFinalizationError("Invalid model response.", "invalid_model_response", "bad_response") from error
+        if ((not assistant_reply.strip() and not incomplete and not calls)
+                or not bridge_reasoning_matches(self.request_body, terminal_event["metadata"])):
             raise PublicStreamFinalizationError(
                 "Granite returned an invalid response.",
                 "invalid_model_response",
@@ -3677,12 +3849,12 @@ class PublicResponseStream:
         response_payload = build_response_payload(
             assistant_reply,
             self.request_body,
-            terminal_event["metadata"],
             self.model_metrics,
             response_id=self.response_id,
             message_id=self.message_id,
             created_at=self.created_at,
         )
+        append_response_calls(response_payload, calls)
         if self.previous_response_id:
             response_payload["previous_response_id"] = self.previous_response_id
         if self.conversation_id is not None:
@@ -3706,6 +3878,7 @@ class PublicResponseStream:
                     *self.retained_history,
                     *self.current_messages,
                     *([assistant_context_message] if assistant_reply.strip() else []),
+                    *(item for item in response_payload["output"] if is_tool_item(item)),
                 ],
             )
             self._response_context_saved = True
@@ -3713,6 +3886,7 @@ class PublicResponseStream:
         additional_fields = telemetry_model_fields(
             self.request_body,
             self.model_metrics,
+            terminal_event["metadata"],
         )
         additional_fields["delivery"] = {"status": "pending"}
         persisted = finish_telemetry_interaction(
@@ -3776,12 +3950,16 @@ class PublicResponseStream:
             raise RuntimeError("A public response stream can only be consumed once.")
         self._iterated = True
         try:
-            for event in build_text_stream_prefix(
+            prefix = build_text_stream_prefix(
                 self.response_id,
                 self.message_id,
                 self.created_at,
                 PUBLIC_MODEL,
-            ):
+                reasoning=public_reasoning(self.request_body),
+                request_body=self.request_body,
+            )
+            text_open = not self.tools
+            for event in (prefix if text_open else prefix[:2]):
                 self.sequence_number += 1
                 yield encode_sse_event(event)
 
@@ -3796,6 +3974,14 @@ class PublicResponseStream:
                 if event_type == "delta":
                     text = granite_event["text"]
                     self.output_parts.append(text)
+                    if not text_open:
+                        if not text.strip():
+                            continue
+                        for opening in prefix[2:]:
+                            self.sequence_number += 1
+                            yield encode_sse_event(opening)
+                        text_open = True
+                        text = self.output_text
                     event = build_text_delta_event(
                         self.message_id,
                         text,
@@ -3835,10 +4021,17 @@ class PublicResponseStream:
                         )
                         return
 
+                    if not text_open and any(item["type"] == "message" for item in response_payload["output"]):
+                        for opening in prefix[2:]:
+                            self.sequence_number += 1
+                            yield encode_sse_event(opening)
+                        if self.output_text:
+                            yield encode_sse_event(build_text_delta_event(self.message_id, self.output_text, self.sequence_number))
+                            self.sequence_number += 1
                     for event in build_text_stream_suffix(
                         response_payload,
                         self.message_id,
-                        self.output_text,
+                        response_payload["output_text"],
                         self.sequence_number,
                     ):
                         if event.get("type") in {"response.completed", "response.incomplete"}:

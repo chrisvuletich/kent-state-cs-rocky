@@ -45,6 +45,38 @@ verifies that the official Python client can consume Rocky's OpenAI-compatible
 HTTP responses; students may continue to use `requests`, `curl`, or any other
 HTTP client.
 
+## Qwen 4 tool/reasoning fixtures
+
+See the [reasoning and function-calling contract](../api-rocky/FUNCTION_CALLING_AND_REASONING_CONTRACT.md)
+for the native capture and the implemented public contract. These checks do
+not contact Granite: the first validates recorded fixtures; the second runs
+the student example with the official SDK against Rocky's Flask test client.
+
+```sh
+python -m unittest discover -s run-test/backend -p test_qwen4_contract_fixtures.py
+python -m unittest discover -s run-test/backend -p test_openai_sdk_compat.py
+```
+
+For the live public-API and website checks, use the
+[release checklist](../deploy/RELEASE_CHECKLIST.md#function-calling-and-reasoning).
+
+To **recapture** from the repo root, first confirm the inference queue and GPU
+are idle or arrange a maintenance window. This opt-in probe sends up to 12
+sequential synthetic requests directly to the existing Ollama daemon (outside
+Rocky's queue). It does not pull a model or switch Rocky's default. The loaded
+model's requested keep-alive is one minute. Use a new local output file:
+
+```sh
+capture_path=$(mktemp)
+ssh bboggia@granite.cs.kent.edu \
+  'python3 - --base-url http://granite.cs.kent.edu:11434' \
+  < run-test/integration/capture_qwen4_contract.py > "$capture_path"
+```
+
+Check the exit status and review the sanitized output before updating any
+fixtures. A different model/version can produce different valid replies; do
+not silently replace the baseline or use a partial capture as a passing run.
+
 ## Frontend tests
 
 Path: run-test/frontend

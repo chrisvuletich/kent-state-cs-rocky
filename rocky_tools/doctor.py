@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import requests
 from pymongo import MongoClient
 from run_env import normalize_chat_api_urls
+from rocky_common.reasoning import default_efforts
 
 
 VALID_APP_ENVS = {"development", "testing", "production"}
@@ -512,9 +513,10 @@ class RockyDoctor:
         reasoning_effort = env(
             "ROCKY_DEFAULT_REASONING_EFFORT", "medium"
         ).lower()
-        if reasoning_effort not in {"low", "medium", "high", "max"}:
+        allowed_efforts = default_efforts(self.inference_model)
+        if reasoning_effort not in allowed_efforts:
             errors.append(
-                "ROCKY_DEFAULT_REASONING_EFFORT must be low, medium, high, or max"
+                "ROCKY_DEFAULT_REASONING_EFFORT must be one of: " + ", ".join(allowed_efforts)
             )
 
         if self.app_env == "production":

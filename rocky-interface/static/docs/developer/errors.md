@@ -40,7 +40,7 @@ request ID.
 | `429` | `rate_limit_exceeded`, `ingress_rate_limit_exceeded` | The API key exhausted its minute limit, or unusually heavy traffic arrived from the same network address. | Wait at least the number of seconds in `Retry-After`, then retry with a small random delay. |
 | `500` | `internal_error` | An unexpected Rocky error occurred. | Record the request ID and retry once after a short delay. Report repeated failures. |
 | `502` | `model_service_unavailable`, `invalid_model_response`, `model_error` | Granite or Ollama could not be reached or returned an unusable response. | Retry once after a short delay. Report repeated failures with the request ID. |
-| `503` | `model_busy`, `request_logging_unavailable`, `rate_limit_unavailable`, `rate_limit_identity_unavailable` | The finite model queue was full or its wait expired, or a required internal service is unavailable. | For `model_busy`, honor the `Retry-After` header. Otherwise wait for the service to recover. |
+| `503` | `model_busy`, `model_not_ready`, `request_logging_unavailable`, `rate_limit_unavailable`, `rate_limit_identity_unavailable` | The queue was full or its wait expired, model discovery could not confirm Granite’s configuration, or a required service is unavailable. | For `model_busy`, honor `Retry-After`. Otherwise wait for the service to recover. |
 | `504` | `model_timeout` | Model generation exceeded the configured time limit. | Retry once with shorter input or ask for a more concise answer. Very small token allowances can instead prevent the model from producing an answer. |
 
 After Rocky authenticates and counts a request, the response includes

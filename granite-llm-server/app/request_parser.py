@@ -3,6 +3,8 @@ import math
 
 from app.config import env_choice, env_int
 from app.image_input import validate_internal_image_block
+from rocky_common.reasoning import default_efforts
+from rocky_common.tool_history import append_native, is_tool_item, validate_sequence
 
 # Default model for when no model is provided by the request/env
 DEFAULT_MODEL_NAME = "gemma4:latest"
@@ -37,16 +39,15 @@ if MAX_IMAGE_TOTAL_PIXELS < MAX_IMAGE_PIXELS:
         "ROCKY_MAX_IMAGE_TOTAL_PIXELS must be at least ROCKY_MAX_IMAGE_PIXELS."
     )
 
-ALLOWED_REASONING_EFFORTS = {
-    "low",
-    "medium",
-    "high",
-    "max",
-}
+
+def get_default_model():
+    return os.getenv("OLLAMA_MODEL", DEFAULT_MODEL_NAME).strip() or DEFAULT_MODEL_NAME
+
+
 DEFAULT_REASONING_EFFORT = env_choice(
     "ROCKY_DEFAULT_REASONING_EFFORT",
     "medium",
-    ALLOWED_REASONING_EFFORTS,
+    default_efforts(get_default_model()),
 )
 if MAX_IMAGE_OUTPUT_TOKENS < MAX_OUTPUT_TOKENS:
     raise RuntimeError(
@@ -59,16 +60,11 @@ if MAX_IMAGE_OUTPUT_TOKENS > MAX_CONTEXT_TOKENS:
         "ROCKY_MAX_CONTEXT_TOKENS."
     )
 
-# Reads the configured Ollama model from the environment so local dev and Granite can use different models without changing cod
-def get_default_model():
-    return os.getenv("OLLAMA_MODEL", DEFAULT_MODEL_NAME).strip() or DEFAULT_MODEL_NAME
-
 def extract_model(payload):
-    model = payload.get("model")
-    if model:
-        return model
-    
-    return get_default_model()
+    model = get_default_model()
+    if payload.get("model", model) != model:
+        raise ValueError("model must match the configured Granite model.")
+    return model
 
 
 def extract_stream(payload):
@@ -91,9 +87,17 @@ def extract_messages(payload, *, allow_images=False):
     image_bytes = 0
     image_pixels = 0
 
+    names = {}
+    if any(map(is_tool_item, input_items)):
+        if not all(isinstance(m, dict) for m in input_items):
+            raise ValueError("Each input item must be an object.")
+        validate_sequence(input_items)
     for message in input_items:
         if not isinstance(message, dict):
             raise ValueError("Each input message must be an object.")
+        if is_tool_item(message):
+            append_native(messages, message, names)
+            continue
         role = message.get("role", "user")
         if role not in {"user", "assistant", "system"}:
             raise ValueError("Input message role is not supported.")
@@ -251,40 +255,3 @@ def extract_generation_options(payload, *, max_output_tokens=MAX_OUTPUT_TOKENS):
             raise ValueError("presence_penalty must be of type int or float.")
         
     return options
-
-
-def extract_reasoning(payload):
-    if "reasoning" not in payload:
-        return None
-    
-    reasoning = payload["reasoning"]
-
-    if not isinstance(reasoning, dict):
-        raise ValueError("reasoning must be of type dict.")
-    
-    if "effort" not in reasoning:
-        raise ValueError("reasoning.effort is required.")
-    
-    effort = reasoning["effort"]
-
-    if not isinstance(effort, str):
-        raise ValueError("reasoning.effort must be of type str")
-    
-    if effort not in ALLOWED_REASONING_EFFORTS:
-        raise ValueError("reasoning.effort must be 'low', 'medium', 'high', or 'max'.")
-    
-    if "summary" not in reasoning:
-        raise ValueError("reasoning.summary is required.")
-    
-    summary = reasoning["summary"]
-
-    if not isinstance(summary, str):
-        raise ValueError("reasoning.summary must be of type str.")
-    
-    if summary != "detailed":
-        raise ValueError("reasoning.summary must be 'detailed'.")
-    
-    return {
-        "effort": effort,
-        "summary": summary,
-    }

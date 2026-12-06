@@ -1,0 +1,112 @@
+{
+  "first_request": {
+    "model": "rocky-contract-model",
+    "input": "Use lookup_room once for course DEMO-101. After you receive its result, reply with only the room code.",
+    "tools": [
+      {
+        "type": "function",
+        "name": "lookup_room",
+        "description": "Return the room code for a fictional course.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "course": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "course"
+          ],
+          "additionalProperties": false
+        },
+        "strict": false
+      }
+    ],
+    "reasoning": {
+      "effort": "none"
+    }
+  },
+  "buffered_response": {
+    "id": "resp_example",
+    "created_at": 1796515200,
+    "model": "rocky-contract-model",
+    "object": "response",
+    "output": [
+      {
+        "type": "function_call",
+        "id": "fc_example",
+        "call_id": "call_example",
+        "name": "lookup_room",
+        "arguments": "{\"course\":\"DEMO-101\"}",
+        "status": "completed"
+      }
+    ],
+    "parallel_tool_calls": true,
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "type": "function",
+        "name": "lookup_room",
+        "description": "Return the room code for a fictional course.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "course": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "course"
+          ],
+          "additionalProperties": false
+        },
+        "strict": false
+      }
+    ],
+    "reasoning": {
+      "effort": "none"
+    },
+    "status": "completed",
+    "usage": {
+      "input_tokens": 200,
+      "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+      "output_tokens": 32,
+      "output_tokens_details": {"reasoning_tokens": 0},
+      "total_tokens": 232
+    }
+  },
+  "stored_followup": {
+    "model": "rocky-contract-model",
+    "previous_response_id": "resp_example",
+    "input": [
+      {
+        "type": "function_call_output",
+        "call_id": "call_example",
+        "output": "MAPLE-731"
+      }
+    ]
+  },
+  "stateless_followup": {
+    "model": "rocky-contract-model",
+    "store": false,
+    "input": [
+      {
+        "role": "user",
+        "content": "Use lookup_room once for course DEMO-101. After you receive its result, reply with only the room code."
+      },
+      {
+        "type": "function_call",
+        "id": "fc_example",
+        "call_id": "call_example",
+        "name": "lookup_room",
+        "arguments": "{\"course\":\"DEMO-101\"}",
+        "status": "completed"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_example",
+        "output": "MAPLE-731"
+      }
+    ]
+  }
+}

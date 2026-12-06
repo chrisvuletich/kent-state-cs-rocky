@@ -3,6 +3,7 @@ import requests
 from urllib3.exceptions import ReadTimeoutError
 
 from app.config import env_float, env_http_url
+from rocky_common.function_tools import ToolError, validated_calls
 
 
 OLLAMA_BASE_URL = env_http_url("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
@@ -50,10 +51,9 @@ def _request_error_kind(error):
     )
 
 
-def check_ollama_readiness(model, *, require_vision=False):
-    if require_vision:
-        # /api/show both proves the configured model exists and exposes the
-        # capability needed for image input, avoiding two serial readiness calls.
+def check_ollama_readiness(model, *, require_vision=False, require_thinking=False, require_tools=False):
+    if require_vision or require_thinking or require_tools:
+        # Check the configured model and required capabilities in one call.
         try:
             response = requests.post(
                 OLLAMA_BASE_URL + "/api/show",
@@ -69,7 +69,10 @@ def check_ollama_readiness(model, *, require_vision=False):
             if isinstance(details, dict)
             else None
         )
-        return isinstance(capabilities, list) and "vision" in capabilities
+        return (isinstance(capabilities, list)
+                and (not require_vision or "vision" in capabilities)
+                and (not require_thinking or "thinking" in capabilities)
+                and (not require_tools or "tools" in capabilities))
 
     try:
         response = requests.get(
@@ -121,13 +124,18 @@ def _extract_provider_telemetry(data):
     return provider
 
 
-def _build_chat_request(model, messages, options, think, *, stream):
+def _build_chat_request(model, messages, options, think, *, stream, tools=()):
     ollama_payload = {
         "model": model,
         "messages": messages,
         "stream": stream,
     }
 
+    if tools:
+        ollama_payload["tools"] = [
+            {"type": "function", "function": {k: t[k] for k in ("name", "description", "parameters") if k in t}}
+            for t in tools
+        ]
     if options:
         ollama_payload["options"] = options
 
@@ -200,7 +208,10 @@ def _iter_bounded_ndjson_lines(response, telemetry):
 class OllamaChatStream:
     """Single-use, bounded iterator over Ollama chat text deltas."""
 
-    def __init__(self, response, telemetry):
+    def __init__(self, response, telemetry, tools=(), parallel=False):
+        self.tool_calls = [] if tools else None
+        self._tools = tools
+        self._parallel = parallel
         self._response = response
         self._telemetry = telemetry
         self._iterated = False
@@ -250,6 +261,11 @@ class OllamaChatStream:
 
                 content = message.get("content")
                 thinking = message.get("thinking")
+                if "tool_calls" in message and message["tool_calls"] != []:
+                    batch = message["tool_calls"]
+                    if self.tool_calls is None or not isinstance(batch, list) or len(self.tool_calls) + len(batch) > 16:
+                        raise OllamaCallError("invalid_response", self._telemetry)
+                    self.tool_calls.extend(batch)
                 if not isinstance(content, str) or (
                     thinking is not None and not isinstance(thinking, str)
                 ):
@@ -267,13 +283,23 @@ class OllamaChatStream:
                     break
 
             limit_reached = self._telemetry.get("provider", {}).get("stop_reason") == "length"
-            if not self._completed or (not self._content_present and not limit_reached):
+            if self.tool_calls:
+                try:
+                    if limit_reached:
+                        self.tool_calls.clear()
+                    elif self._telemetry.get("provider", {}).get("stop_reason") != "stop":
+                        raise ToolError("tool_calls", "Unfinished calls.")
+                    else:
+                        self.tool_calls = validated_calls(self.tool_calls, self._tools, self._parallel)
+                except ToolError as error:
+                    raise OllamaCallError("invalid_response", self._telemetry) from error
+            if not self._completed or (not self._content_present and not limit_reached and not self.tool_calls):
                 raise OllamaCallError("invalid_response", self._telemetry)
         finally:
             self.close()
 
 
-def call_ollama_chat(model, messages, options=None, think=None):
+def call_ollama_chat(model, messages, options=None, think=None, *, tools=(), parallel=False):
     url = OLLAMA_BASE_URL + "/api/chat"
     request_body, telemetry = _build_chat_request(
         model,
@@ -281,6 +307,7 @@ def call_ollama_chat(model, messages, options=None, think=None):
         options,
         think,
         stream=False,
+        tools=tools,
     )
 
     try:
@@ -315,17 +342,29 @@ def call_ollama_chat(model, messages, options=None, think=None):
     # Thinking uses the same generation budget as visible output. A valid
     # length-limited reply may therefore have no answer text at all.
     limit_reached = telemetry["provider"].get("stop_reason") == "length"
-    if not isinstance(content, str) or (not content.strip() and not limit_reached):
+    calls = []
+    if isinstance(message, dict) and "tool_calls" in message and not limit_reached:
+        try:
+            calls = validated_calls(message["tool_calls"], tools, parallel)
+            if calls and (data.get("done") is not True or data.get("done_reason") != "stop"):
+                raise ToolError("tool_calls", "Unfinished function call.")
+        except ToolError as error:
+            raise OllamaCallError("invalid_response", telemetry) from error
+    if not isinstance(content, str) or (not content.strip() and not limit_reached and not calls):
         raise OllamaCallError("invalid_response", telemetry)
 
+    thinking = message.get("thinking")
+    if thinking is not None and not isinstance(thinking, str):
+        raise OllamaCallError("invalid_response", telemetry)
     return {
         "content": content,
-        "thinking_present": bool(message.get("thinking")),
+        "tool_calls": calls,
+        "thinking_present": bool(thinking),
         "telemetry": telemetry,
     }
 
 
-def call_ollama_chat_stream(model, messages, options=None, think=None):
+def call_ollama_chat_stream(model, messages, options=None, think=None, *, tools=(), parallel=False):
     """Open an Ollama chat stream without consuming its NDJSON body."""
     url = OLLAMA_BASE_URL + "/api/chat"
     request_body, telemetry = _build_chat_request(
@@ -334,6 +373,7 @@ def call_ollama_chat_stream(model, messages, options=None, think=None):
         options,
         think,
         stream=True,
+        tools=tools,
     )
 
     try:
@@ -355,4 +395,4 @@ def call_ollama_chat_stream(model, messages, options=None, think=None):
         kind = "timeout" if status_code in (408, 504) else "http_error"
         raise OllamaCallError(kind, telemetry) from error
 
-    return OllamaChatStream(response, telemetry)
+    return OllamaChatStream(response, telemetry, tools, parallel)

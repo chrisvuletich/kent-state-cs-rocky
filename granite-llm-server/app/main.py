@@ -1,4 +1,3 @@
-import os
 import secrets
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -54,13 +53,16 @@ from app.request_parser import (
     extract_generation_options,
     extract_messages,
     extract_model,
-    extract_reasoning,
+    get_default_model,
     extract_stream,
 )
 from app.stream_contract import (
     STREAM_CONTENT_TYPE,
     encode_stream_event,
 )
+from rocky_common.reasoning import ollama_think, requested_effort, supported_efforts
+from rocky_common.function_tools import active_tools
+from rocky_common.tool_history import is_tool_item
 
 
 app = Flask(__name__)
@@ -139,20 +141,13 @@ def granite_authentication_error():
     }), 503
 
 
-def generation_metadata(reasoning, thinking_present):
-    metadata = {
+def generation_metadata(requested, thinking_present):
+    return {
         "source": "ollama",
-        "reasoning_requested": reasoning is not None,
-        "reasoning_applied": thinking_present,
-        "reasoning_effort": (
-            reasoning["effort"]
-            if reasoning is not None
-            else DEFAULT_REASONING_EFFORT
-        ),
+        "requested_effort": requested,
+        "effective_effort": requested or DEFAULT_REASONING_EFFORT,
+        "thinking_present": thinking_present,
     }
-    if reasoning is not None:
-        metadata["reasoning_summary_requested"] = reasoning["summary"]
-    return metadata
 
 
 def model_error_details(kind):
@@ -333,26 +328,9 @@ def iter_stream_events(model, upstream, reasoning, heartbeat_seconds, ticket):
         })
         return
 
-    if (
-        reasoning is not None
-        and not upstream.thinking_present
-        and upstream.telemetry.get("provider", {}).get("stop_reason") != "length"
-    ):
-        yield encode_stream_event({
-            "type": "error",
-            "error": {
-                "type": "model_error",
-                "message": (
-                    "Reasoning was requested, but the model returned "
-                    "no reasoning output."
-                ),
-            },
-            "telemetry": generation_telemetry(ticket, upstream.telemetry),
-        })
-        return
-
     yield encode_stream_event({
         "type": "completed",
+        **({"tool_calls": upstream.tool_calls} if isinstance(getattr(upstream, "tool_calls", None), list) else {}),
         "telemetry": generation_telemetry(ticket, upstream.telemetry),
         "metadata": generation_metadata(
             reasoning,
@@ -406,10 +384,12 @@ class QueuedGraniteStreamBody:
         reasoning,
         ticket,
         heartbeat_seconds,
+        tool_options=None,
     ):
         self.model = model
         self.messages = messages
         self.options = options
+        self.tool_options = tool_options or {}
         self.think = think
         self.reasoning = reasoning
         self.ticket = ticket
@@ -473,6 +453,7 @@ class QueuedGraniteStreamBody:
                     self.messages,
                     self.options,
                     self.think,
+                    **self.tool_options,
                 )
             except OllamaCallError as error:
                 yield encode_stream_event({
@@ -526,10 +507,12 @@ def ready():
     if not granite_request_is_authorized():
         return granite_authentication_error()
 
-    model = os.getenv("OLLAMA_MODEL", "gemma4:latest").strip() or "gemma4:latest"
+    model = get_default_model()
     ready_now = check_ollama_readiness(
         model,
         require_vision=ENABLE_IMAGE_INPUT,
+        require_thinking=bool(supported_efforts(model)),
+        require_tools=bool(supported_efforts(model)),
     )
     return jsonify({
         "ok": ready_now,
@@ -540,6 +523,10 @@ def ready():
             "supports_image_input": ENABLE_IMAGE_INPUT,
             "generation": {
                 "default_reasoning_effort": DEFAULT_REASONING_EFFORT,
+                "supported_reasoning_efforts": supported_efforts(model),
+                "supports_buffered_function_calls": bool(supported_efforts(model)),
+                "supports_function_call_outputs": bool(supported_efforts(model)),
+                "supports_streaming_function_calls": bool(supported_efforts(model)) and ENABLE_STREAMING,
                 "max_output_tokens": MAX_OUTPUT_TOKENS,
                 "max_image_output_tokens": MAX_IMAGE_OUTPUT_TOKENS,
                 "max_context_tokens": MAX_CONTEXT_TOKENS,
@@ -580,7 +567,7 @@ def generate():
     raw_request_body = request.get_data(cache=True)
     payload = request.get_json(silent=True)
 
-    if payload is None:
+    if not isinstance(payload, dict):
         return jsonify({
             "error": {
                 "type": "bad_request",
@@ -601,8 +588,13 @@ def generate():
         )
         options.setdefault("num_predict", output_token_limit)
         options["num_ctx"] = MAX_CONTEXT_TOKENS
-        reasoning = extract_reasoning(payload)
+        reasoning = requested_effort(payload, model)
         stream = extract_stream(payload)
+        tools = active_tools(payload, model)
+        if any(map(is_tool_item, payload["input"])) and (has_images or not supported_efforts(model)):
+            raise ValueError("Function history requires text requests on a supported model.")
+        if tools and has_images:
+            raise ValueError("Functions with images are not supported.")
     except ValueError as error:
         return jsonify({
             "error": {
@@ -619,11 +611,8 @@ def generate():
             }
         }), 400
 
-    think = (
-        reasoning["effort"]
-        if reasoning is not None
-        else DEFAULT_REASONING_EFFORT
-    )
+    think = ollama_think(model, reasoning or DEFAULT_REASONING_EFFORT)
+    tool_options = {"tools": tools, "parallel": payload.get("parallel_tool_calls", True)} if tools else {}
 
     ticket = INFERENCE_QUEUE.request_slot(len(raw_request_body))
     admission_status = ticket.wait(poll_seconds=0) if stream else ticket.wait()
@@ -637,6 +626,7 @@ def generate():
                 reasoning,
                 ticket,
                 QUEUE_HEARTBEAT_SECONDS,
+                tool_options,
             ))
         return queue_busy_response(admission_status, ticket)
 
@@ -648,6 +638,7 @@ def generate():
                 messages,
                 options,
                 think,
+                **tool_options,
             )
         except OllamaCallError as error:
             end_admitted_inference(ticket)
@@ -674,7 +665,7 @@ def generate():
         return granite_stream_response(stream_body)
 
     try:
-        ollama_result = call_ollama_chat(model, messages, options, think)
+        ollama_result = call_ollama_chat(model, messages, options, think, **tool_options)
     except OllamaCallError as error:
         details = model_error_details(error.kind)
         return jsonify({
@@ -693,30 +684,12 @@ def generate():
     finally:
         end_admitted_inference(ticket)
     
-    if (
-        reasoning is not None
-        and not ollama_result["thinking_present"]
-        and ollama_result["telemetry"].get("provider", {}).get("stop_reason") != "length"
-    ):
-        return jsonify({
-            "error": {
-                "type": "model_error",
-                "message": (
-                    "Reasoning was requested, but the model "
-                    "returned no reasoning output."
-                )
-            },
-            "telemetry": generation_telemetry(
-                ticket,
-                ollama_result["telemetry"],
-            ),
-        }), 502
-    
     metadata = generation_metadata(reasoning, ollama_result["thinking_present"])
 
     return jsonify({
         "model": model,
         "output_text": ollama_result["content"],
+        **({"tool_calls": ollama_result.get("tool_calls", [])} if tools else {}),
         "metadata": metadata,
         "telemetry": generation_telemetry(ticket, ollama_result["telemetry"]),
     }), 200

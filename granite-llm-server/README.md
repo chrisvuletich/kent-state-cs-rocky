@@ -39,7 +39,6 @@ curl -N http://127.0.0.1:5002/generate \
   -H "Content-Type: application/json" \
   -H "X-Rocky-Granite-Token: $ROCKY_GRANITE_TOKEN" \
   -d '{
-    "model": "gemma4:latest",
     "input": [{
       "role": "user",
       "content": [{"type": "input_text", "text": "Hello"}]
@@ -53,6 +52,10 @@ to 16 MiB. A downstream disconnect closes the Ollama response and releases the
 inference slot immediately.
 
 Rocky consumes this private stream and translates it into public Responses SSE.
+With active function definitions the private completed frame also carries
+`tool_calls`: complete validated calls in provider order, or an empty array.
+Text still streams independently. Calls from earlier native frames are not
+released until the provider finishes, and token-limited turns publish no calls.
 
 The internal `completed` event means the provider finished generating, including
 when its token allowance ran out. In that case `telemetry.provider.stop_reason`
@@ -65,6 +68,13 @@ Granite performs defense-in-depth image verification before contacting Ollama.
 Public rollout for either feature requires its matching flag in both services,
 and Granite readiness verifies the installed Ollama model advertises `vision`
 before image input can be ready.
+
+For the verified Qwen 4 quant, `/ready` also requires Ollama's `thinking`
+capability. Rocky and Granite share the model-specific effort mapping in
+[`rocky_common/reasoning.py`](../rocky_common/reasoning.py); deploy that
+package with both services. For overrides, `/generate` accepts only
+`"reasoning": {"effort": "..."}`. Native thinking is never sent back; only
+its presence is reported. An answer without thinking text is still valid.
 
 Set the same `ROCKY_GRANITE_TOKEN` here and on the Rocky chat API. The public
 model identifier is configured with `ROCKY_PUBLIC_MODEL`; the bridge sends the
