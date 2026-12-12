@@ -319,7 +319,8 @@ class TelemetryStore:
                 {
                     "_id": interaction["request_id"],
                     "state": "terminal",
-                    "outcome": "completed",
+                    # Both completed and token-limited streams send a final frame.
+                    "delivery.status": "pending",
                 },
                 {"$set": {
                     "delivery": {

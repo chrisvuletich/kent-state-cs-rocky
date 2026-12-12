@@ -1,110 +1,45 @@
-/* Topbar */
+/* Topbar: a slim bar that only appears when the sidebar is a drawer. */
 .topbar {
-	height: var(--size-topbar-height);
-	background: var(--color-bg-topbar);
-	display: flex;
-	align-items: center;
-	padding: 0 var(--space-3xl);
-	gap: var(--space-lg);
-	box-shadow: var(--shadow-topbar);
-	flex-shrink: 0;
-	border-bottom: 4px solid var(--color-highlight-gold);
-}
-
-.brand-logo {
-	height: 56px;
-	width: auto;
-	filter: var(--brand-logo-filter);
-}
-
-.brand-text {
-	display: flex;
-	flex-direction: column;
-	line-height: var(--line-height-tight);
+	display: none;
 }
 
 .brand-name {
-	color: var(--color-text-inverse);
-	font-weight: var(--font-weight-bold);
-	font-size: 28px;
-}
-
-.brand-sub {
-	color: rgba(255, 255, 255, 0.84);
-	font-size: var(--font-size-sm);
-}
-
-.ksu-logo {
-	height: 56px;
-	width: auto;
-	margin-left: auto;
+	color: var(--rk-sidebar-text);
+	font-size: var(--rk-text-xl);
+	font-weight: var(--font-weight-semibold);
 }
 
 .hamburger {
-	display: none;
-	flex-direction: column;
+	display: flex;
+	align-items: center;
 	justify-content: center;
-	gap: 5px;
+	width: var(--rk-control-lg);
+	height: var(--rk-control-lg);
+	padding: 0;
+	border: 0;
+	border-radius: var(--rk-radius-control);
 	background: transparent;
-	border: none;
 	cursor: pointer;
-	padding: 4px;
-	min-width: 48px;
-	min-height: 48px;
 }
 
-.hamburger-line {
-	display: block;
+.hamburger img {
 	width: 24px;
-	height: 2px;
-	background: white;
-	border-radius: 2px;
+	height: 24px;
+}
+
+.hamburger:focus-visible {
+	outline-color: var(--rk-sidebar-text);
 }
 
 @media (max-width: 768px) {
 	.topbar {
-		padding: 0 var(--space-md);
-		gap: var(--space-sm);
-	}
-
-	.hamburger {
 		display: flex;
-	}
-
-	.brand-logo {
-		height: 48px;
-	}
-
-	.brand-name {
-		font-size: 22px;
-	}
-
-	.ksu-logo {
-		height: auto;
-		max-width: 34%;
-		margin-right: 0;
-	}
-}
-
-@media (max-width: 380px) {
-	.topbar {
-		padding: 0 var(--space-sm);
+		align-items: center;
 		gap: var(--space-sm);
-	}
-
-	.brand-logo {
-		height: 40px;
-	}
-
-	.brand-name {
-		font-size: 20px;
-	}
-
-	.brand-sub {
-		display: none;
-	}
-
-	.ksu-logo {
-		height: 32px;
+		flex-shrink: 0;
+		height: var(--size-topbar-height);
+		padding: 0 6px;
+		background: var(--rk-sidebar-bg);
+		border-bottom: 1px solid var(--rk-sidebar-border);
 	}
 }

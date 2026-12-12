@@ -355,7 +355,7 @@ class BackendValidationTests(BackendTestCase):
         self.assertIsNotNone(course_before)
         self.assertEqual(course_before.get("has_api_key"), True)
 
-        delete_response = self.client.delete("/courses/1/api-key", headers=self.admin_headers)
+        delete_response = self.client.delete("/courses/1/api-keys", json={"confirm": "DELETE ALL KEYS"}, headers=self.admin_headers)
         self.assertEqual(delete_response.status_code, 200)
 
         after_delete = self.client.get("/courses", headers=self.admin_headers)

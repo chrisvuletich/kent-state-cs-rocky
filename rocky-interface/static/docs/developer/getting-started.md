@@ -66,10 +66,10 @@ response continuation; it does not disable institutional audit logging.
 
 Now that you understand the basics of APIs, you're ready to begin using the Rocky API.
 
-- [Generate your API key](/?frame=help&doc=apikey).
-- Read the [Python example](/?frame=help&doc=python).
-- Explore the [API Reference](/?frame=help&doc=reference).
-- Try the [Streaming Example](/?frame=help&doc=streaming) when your model
+- [Generate your API key](/help?doc=apikey).
+- Read the [Python example](/help?doc=python).
+- Explore the [API Reference](/help?doc=reference).
+- Try the [Streaming Example](/help?doc=streaming) when your model
   advertises streaming.
-- Try the [Image Input Example](/?frame=help&doc=image-input) with
+- Try the [Image Input Example](/help?doc=image-input) with
   course-appropriate local images.

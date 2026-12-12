@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import Badge from '$lib/components/ui/Badge.svelte';
+	import '$lib/styles/components/modules/ui.css';
 
 	export let title = 'Key Slot';
 	export let keyName = '';
@@ -29,6 +31,8 @@
 	let isRemoving = false;
 	let copyStatus = '';
 	let copyStatusTimeout: ReturnType<typeof setTimeout> | null = null;
+
+	$: keyExists = hasExistingKey || generatedExists || Boolean(maskedPreview);
 
 	$: if (slotIdentity !== lastSlotIdentity) {
 		visibleKey = null;
@@ -106,12 +110,22 @@
 	});
 </script>
 
-<div class="course-panel">
-	<h3>{title}</h3>
+<div class="course-panel key-slot">
+	<div class="key-slot-header">
+		<h3>{title}</h3>
+		{#if !keyExists}
+			<Badge tone="neutral">No key</Badge>
+		{:else if isKeyActive}
+			<Badge tone="success">Active</Badge>
+		{:else}
+			<Badge tone="warning">Disabled</Badge>
+		{/if}
+	</div>
 	{#if readOnly}
 		<p><strong>Key Name:</strong> {keyName}</p>
 	{:else}
-		<div class="course-group-create-row">
+		<label class="key-slot-field">
+			<span class="key-slot-label">Name</span>
 			<input
 				class="text-input"
 				type="text"
@@ -120,13 +134,13 @@
 				aria-label={`${title} key name`}
 				oninput={(event) => onKeyNameChange((event.currentTarget as HTMLInputElement).value)}
 			/>
-		</div>
+		</label>
 	{/if}
-	<p>
+	<p class="key-slot-value">
 		<strong>Key:</strong>
-		{#if hasExistingKey || generatedExists || maskedPreview}
+		{#if keyExists}
 			{#if isKeyActive}
-				{maskedPreview}
+				<code>{maskedPreview}</code>
 			{:else}
 				{disabledMessage}
 			{/if}
@@ -141,9 +155,16 @@
 			>
 			<code>{visibleKey}</code>
 			<div class="course-inline-actions">
-				<button type="button" class="list-go-btn" onclick={copyVisibleKey}>Copy API Key</button>
-				<button type="button" class="list-go-btn" onclick={handleHide} disabled={hideDisabled}
-					>Dismiss</button
+				<button
+					type="button"
+					class="rk-button rk-button--primary rk-button--md"
+					onclick={copyVisibleKey}>Copy API Key</button
+				>
+				<button
+					type="button"
+					class="rk-button rk-button--secondary rk-button--md"
+					onclick={handleHide}
+					disabled={hideDisabled}>Dismiss</button
 				>
 			</div>
 			{#if copyStatus}<p class="course-key-copy-status" role="status">{copyStatus}</p>{/if}
@@ -155,20 +176,16 @@
 		<div class="course-inline-actions">
 			<button
 				type="button"
-				class="list-go-btn"
+				class={`rk-button rk-button--md ${keyExists ? 'rk-button--secondary' : 'rk-button--primary'}`}
 				onclick={handleGenerate}
 				disabled={generateDisabled || isGenerating || isRemoving}
 			>
-				{isGenerating
-					? 'Working…'
-					: hasExistingKey || generatedExists || maskedPreview
-						? 'Regenerate Key'
-						: 'Generate Key'}
+				{isGenerating ? 'Working…' : keyExists ? 'Regenerate Key' : 'Generate Key'}
 			</button>
 			{#if hasExistingKey || visibleKey || maskedPreview}
 				<button
 					type="button"
-					class="list-go-btn"
+					class="rk-button rk-button--danger-quiet rk-button--md"
 					onclick={handleRemove}
 					disabled={removeDisabled || isGenerating || isRemoving}
 					>{isRemoving ? 'Removing…' : 'Remove Key'}</button
@@ -177,13 +194,14 @@
 			{#if (hasExistingKey || visibleKey || maskedPreview) && showToggleActive}
 				<button
 					type="button"
-					class="list-go-btn"
+					class="rk-button rk-button--quiet rk-button--md"
 					onclick={handleToggleActive}
 					disabled={toggleActiveDisabled}
 				>
 					{isKeyActive ? 'Deactivate Key' : 'Activate Key'}
 				</button>
 			{/if}
+			<a class="key-slot-help" href="/help?doc=apikey">How to use a key</a>
 		</div>
 	{/if}
 </div>

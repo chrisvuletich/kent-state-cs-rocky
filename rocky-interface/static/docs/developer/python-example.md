@@ -146,11 +146,11 @@ text answer on the first turn is valid API behavior but does not pass this demo.
 
 ## Next Steps
 
-- [Generate your API key](/?frame=help&doc=apikey).
-- Read the [API Reference](/?frame=help&doc=reference).
-- Learn authentication [best practices](/?frame=help&doc=best-practices).
-- Try the [JavaScript example](/?frame=help&doc=javascript).
+- [Generate your API key](/help?doc=apikey).
+- Read the [API Reference](/help?doc=reference).
+- Learn authentication [best practices](/help?doc=best-practices).
+- Try the [JavaScript example](/help?doc=javascript).
 - Stream text incrementally with the
-  [Streaming Example](/?frame=help&doc=streaming).
+  [Streaming Example](/help?doc=streaming).
 - Analyze a local image with the
-  [Image Input Example](/?frame=help&doc=image-input).
+  [Image Input Example](/help?doc=image-input).

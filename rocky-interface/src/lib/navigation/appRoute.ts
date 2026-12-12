@@ -24,7 +24,7 @@ export const appFrameQueryKeys: Record<FrameName, readonly string[]> = {
 		'request'
 	],
 	users: [],
-	courses: ['course'],
+	courses: [],
 	admin: [],
 	audit: [],
 	'api-keys': [],
@@ -67,24 +67,39 @@ export function isAccessibleRequestedFrame(value: string | null, isAdmin: boolea
 	return isFrameName(normalizedFrame) && canAccessFrame(normalizedFrame, isAdmin);
 }
 
+/** Each screen has its own path: /chat, /courses/42, /help?doc=intro. */
+export function appPath(frame: FrameName, courseId?: number | null): string {
+	if (frame === 'courses' && Number.isSafeInteger(courseId) && (courseId ?? 0) > 0) {
+		return `/courses/${courseId}`;
+	}
+	return `/${frame}`;
+}
+
+export function frameFromPathname(pathname: string): FrameName | null {
+	const segment = pathname.split('/')[1] ?? '';
+	return isFrameName(segment) ? segment : null;
+}
+
+/** The raw course segment of /courses/<id>, or null when the path names no course. */
+export function courseParamFromPathname(pathname: string): string | null {
+	const [, frame, course] = pathname.split('/');
+	if (frame !== 'courses' || !course) return null;
+	try {
+		return decodeURIComponent(course);
+	} catch {
+		return course;
+	}
+}
+
 export function buildAppUrl(current: Pick<URL, 'href'>, destination: AppDestination): URL {
 	const url = new URL(current.href);
-	url.pathname = '/';
+	url.pathname = appPath(destination.frame, destination.courseId);
 	url.hash = '';
 
 	for (const key of frameSpecificQueryKeys) {
 		url.searchParams.delete(key);
 	}
-
-	url.searchParams.set('frame', destination.frame);
-
-	if (
-		destination.frame === 'courses' &&
-		Number.isSafeInteger(destination.courseId) &&
-		(destination.courseId ?? 0) > 0
-	) {
-		url.searchParams.set('course', String(destination.courseId));
-	}
+	url.searchParams.delete('frame');
 
 	if (destination.frame === 'chat') {
 		const conversationId = trimmed(destination.conversationId);
@@ -98,6 +113,41 @@ export function buildAppUrl(current: Pick<URL, 'href'>, destination: AppDestinat
 
 	url.searchParams.sort();
 	return url;
+}
+
+/**
+ * Where a request for "/" should go. Links from before each screen had its own
+ * path look like /?frame=courses&course=42; they keep working through this.
+ */
+export function rootRedirectTarget(
+	current: Pick<URL, 'href'>,
+	rememberedFrame: FrameName,
+	isAdmin: boolean
+): string {
+	const url = new URL(current.href);
+	const params = url.searchParams;
+	const frame = resolveAppFrame(params, rememberedFrame, isAdmin);
+	const requested = (params.get('frame') || '').trim().toLowerCase();
+	// A frame the person asked for but may not open sends them to the default page with nothing carried over.
+	const carriesState = Boolean(trimmed(params.get('doc'))) || requested === frame;
+
+	const target = new URL(url.href);
+	target.hash = '';
+	target.search = '';
+	target.pathname = appPath(frame);
+	if (!carriesState) return target.pathname;
+
+	const allowedKeys = new Set(appFrameQueryKeys[frame]);
+	for (const [key, value] of params) {
+		if (frame === 'courses' && key === 'course') {
+			const courseId = trimmed(value, 32);
+			if (courseId) target.pathname = `/courses/${encodeURIComponent(courseId)}`;
+		} else if (allowedKeys.has(key)) {
+			target.searchParams.set(key, value);
+		}
+	}
+	target.searchParams.sort();
+	return `${target.pathname}${target.search}`;
 }
 
 export function appHref(current: Pick<URL, 'href'>, destination: AppDestination): string {

@@ -24,6 +24,8 @@ rocky-interface/coverage/
 !.env.example
 !.env.test
 /etc/rocky/
+/bridge.handoff
+/.handoff.*
 granite-llm-server/input_example.txt
 
 # OS

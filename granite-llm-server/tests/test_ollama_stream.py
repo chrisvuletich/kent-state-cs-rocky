@@ -4,8 +4,8 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-import requests
-from urllib3.exceptions import ReadTimeoutError
+import httpx
+from provider_fixture import ProviderResponse
 
 from app import ollama_client
 from app.ollama_client import OllamaCallError, call_ollama_chat_stream
@@ -20,25 +20,12 @@ def encode_event(event):
     ).encode("utf-8") + b"\n"
 
 
-class FakeStreamingResponse:
-    def __init__(self, chunks=(), status_code=200):
-        self.chunks = list(chunks)
-        self.status_code = status_code
-        self.close_calls = 0
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise requests.HTTPError(response=self)
-
-    def iter_content(self, chunk_size):
-        self.chunk_size = chunk_size
-        for chunk in self.chunks:
-            if isinstance(chunk, Exception):
-                raise chunk
-            yield chunk
-
-    def close(self):
-        self.close_calls += 1
+def deltas_for(stream):
+    events = stream.events(10)
+    first = next(events)
+    if first is not ollama_client.STREAM_STARTED:
+        raise AssertionError("Expected provider to open immediately")
+    return events
 
 
 def successful_body(*, include_thinking=False):
@@ -73,11 +60,11 @@ class OllamaStreamingClientTests(unittest.TestCase):
             for done in (True, False):
                 with self.subTest(text=text, done=done):
                     frame = {"message": {"content": text, "tool_calls": [{"function": {"name": "lookup"}}]}, "done": done}
-                    response = FakeStreamingResponse([encode_event(frame)])
-                    with patch.object(ollama_client.requests, "post", return_value=response):
+                    response = ProviderResponse([encode_event(frame)])
+                    with patch.object(httpx.AsyncClient, "stream", return_value=response):
                         stream = call_ollama_chat_stream("model", [])
                         with self.assertRaises(OllamaCallError) as caught:
-                            next(iter(stream))
+                            next(deltas_for(stream))
                     self.assertEqual(caught.exception.kind, "invalid_response")
                     self.assertEqual(response.close_calls, 1)
 
@@ -89,11 +76,11 @@ class OllamaStreamingClientTests(unittest.TestCase):
             {"message": {"content": ""}, "done": True, "done_reason": "stop"},
         ):
             with self.subTest(frame=frame):
-                response = FakeStreamingResponse([encode_event(frame)])
-                with patch.object(ollama_client.requests, "post", return_value=response):
+                response = ProviderResponse([encode_event(frame)])
+                with patch.object(httpx.AsyncClient, "stream", return_value=response):
                     stream = call_ollama_chat_stream("gemma4:latest", [{"role": "user", "content": "Hello"}])
                     with self.assertRaises(OllamaCallError) as raised:
-                        list(stream)
+                        list(deltas_for(stream))
                 self.assertEqual(raised.exception.kind, "invalid_response")
                 self.assertEqual(response.close_calls, 1)
 
@@ -156,24 +143,24 @@ class OllamaStreamingClientTests(unittest.TestCase):
     def test_streams_split_utf8_chunks_and_collects_final_telemetry(self):
         body = successful_body(include_thinking=True)
         emoji_index = body.index("🪨".encode("utf-8"))
-        response = FakeStreamingResponse([
+        response = ProviderResponse([
             body[:emoji_index + 1],
             body[emoji_index + 1:],
         ])
 
-        with patch.object(ollama_client.requests, "post", return_value=response) as post:
+        with patch.object(httpx.AsyncClient, "stream", return_value=response) as post:
             stream = call_ollama_chat_stream(
                 "gemma4:latest",
                 [{"role": "user", "content": "Hello"}],
                 {"num_predict": 20},
                 "medium",
             )
-            deltas = list(stream)
+            deltas = list(deltas_for(stream))
 
         self.assertEqual(deltas, ["Olá ", "🪨"])
         self.assertTrue(stream.thinking_present)
         self.assertEqual(stream.telemetry, {
-            "model_input_bytes": len(post.call_args.kwargs["data"]),
+            "model_input_bytes": len(post.call_args.kwargs["content"]),
             "model_output_bytes": len(body),
             "provider": {
                 "actual_model": "gemma4:latest",
@@ -184,7 +171,7 @@ class OllamaStreamingClientTests(unittest.TestCase):
         })
         self.assertEqual(response.close_calls, 1)
 
-        request_payload = json.loads(post.call_args.kwargs["data"])
+        request_payload = json.loads(post.call_args.kwargs["content"])
         self.assertEqual(request_payload, {
             "model": "gemma4:latest",
             "messages": [{"role": "user", "content": "Hello"}],
@@ -192,71 +179,67 @@ class OllamaStreamingClientTests(unittest.TestCase):
             "options": {"num_predict": 20},
             "think": "medium",
         })
-        self.assertTrue(post.call_args.kwargs["stream"])
+        self.assertEqual(post.call_args.args[0], "POST")
         self.assertEqual(
             post.call_args.kwargs["headers"],
-            {"Content-Type": "application/json"},
+            {"Content-Type": "application/json", "Accept-Encoding": "identity"},
         )
 
     def test_stream_accepts_crlf_and_a_final_line_without_newline(self):
         lines = successful_body().splitlines()
         body = b"\r\n".join(lines)
-        response = FakeStreamingResponse([body])
+        response = ProviderResponse([body])
 
-        with patch.object(ollama_client.requests, "post", return_value=response):
+        with patch.object(httpx.AsyncClient, "stream", return_value=response):
             stream = call_ollama_chat_stream(
                 "gemma4:latest",
                 [{"role": "user", "content": "Hello"}],
             )
 
-        self.assertEqual(list(stream), ["Olá ", "🪨"])
+            self.assertEqual(list(deltas_for(stream)), ["Olá ", "🪨"])
         self.assertEqual(stream.telemetry["model_output_bytes"], len(body))
 
     def test_stream_is_single_use(self):
-        response = FakeStreamingResponse([successful_body()])
-        with patch.object(ollama_client.requests, "post", return_value=response):
+        response = ProviderResponse([successful_body()])
+        with patch.object(httpx.AsyncClient, "stream", return_value=response):
             stream = call_ollama_chat_stream(
                 "gemma4:latest",
                 [{"role": "user", "content": "Hello"}],
             )
 
-        self.assertEqual(list(stream), ["Olá ", "🪨"])
+            self.assertEqual(list(deltas_for(stream)), ["Olá ", "🪨"])
         with self.assertRaisesRegex(RuntimeError, "only be consumed once"):
-            list(stream)
+            list(deltas_for(stream))
 
     def test_pre_stream_http_failure_is_sanitized_and_closed(self):
-        response = FakeStreamingResponse(status_code=504)
+        response = ProviderResponse(status_code=504)
         with (
-            patch.object(ollama_client.requests, "post", return_value=response),
+            patch.object(httpx.AsyncClient, "stream", return_value=response),
             self.assertRaises(OllamaCallError) as raised,
         ):
-            call_ollama_chat_stream(
-                "gemma4:latest",
-                [{"role": "user", "content": "Hello"}],
-            )
+            stream = call_ollama_chat_stream("gemma4:latest", [])
+            list(stream.events(10))
 
         self.assertEqual(raised.exception.kind, "timeout")
         self.assertEqual(raised.exception.telemetry["model_output_bytes"], 0)
         self.assertEqual(response.close_calls, 1)
 
     def test_midstream_timeout_is_sanitized_and_closed(self):
-        wrapped_timeout = requests.ConnectionError(
-            ReadTimeoutError(None, "/api/chat", "private provider details")
-        )
-        response = FakeStreamingResponse([
+        wrapped_timeout = httpx.ReadTimeout("private provider details")
+        response = ProviderResponse([
             encode_event({
                 "message": {"role": "assistant", "content": "Partial"},
                 "done": False,
             }),
             wrapped_timeout,
         ])
-        with patch.object(ollama_client.requests, "post", return_value=response):
+        with patch.object(httpx.AsyncClient, "stream", return_value=response):
             stream = call_ollama_chat_stream(
                 "gemma4:latest",
                 [{"role": "user", "content": "Hello"}],
             )
 
-        iterator = iter(stream)
+            iterator = deltas_for(stream)
         self.assertEqual(next(iterator), "Partial")
         with self.assertRaises(OllamaCallError) as raised:
             next(iterator)
@@ -268,6 +251,7 @@ class OllamaStreamingClientTests(unittest.TestCase):
     def test_malformed_or_incomplete_provider_streams_fail_closed(self):
         invalid_bodies = (
             b"not-json\n",
+            b'{"message":{"content":"\\ud800"},"done":true}\n',
             encode_event(["not", "an", "object"]),
             encode_event({"error": "private provider failure"}),
             encode_event({
@@ -285,10 +269,10 @@ class OllamaStreamingClientTests(unittest.TestCase):
         )
         for body in invalid_bodies:
             with self.subTest(body=body):
-                response = FakeStreamingResponse([body])
+                response = ProviderResponse([body])
                 with patch.object(
-                    ollama_client.requests,
-                    "post",
+                    httpx.AsyncClient,
+                    "stream",
                     return_value=response,
                 ):
                     stream = call_ollama_chat_stream(
@@ -296,8 +280,8 @@ class OllamaStreamingClientTests(unittest.TestCase):
                         [{"role": "user", "content": "Hello"}],
                     )
 
-                with self.assertRaises(OllamaCallError) as raised:
-                    list(stream)
+                    with self.assertRaises(OllamaCallError) as raised:
+                        list(deltas_for(stream))
                 self.assertEqual(raised.exception.kind, "invalid_response")
                 self.assertEqual(response.close_calls, 1)
 
@@ -307,12 +291,12 @@ class OllamaStreamingClientTests(unittest.TestCase):
             ("_MAX_STREAM_BODY_BYTES", 8),
         ):
             with self.subTest(setting=setting):
-                response = FakeStreamingResponse([b"123456789"])
+                response = ProviderResponse([b"123456789"])
                 with (
                     patch.object(ollama_client, setting, limit),
                     patch.object(
-                        ollama_client.requests,
-                        "post",
+                        httpx.AsyncClient,
+                        "stream",
                         return_value=response,
                     ),
                 ):
@@ -321,7 +305,7 @@ class OllamaStreamingClientTests(unittest.TestCase):
                         [{"role": "user", "content": "Hello"}],
                     )
                     with self.assertRaises(OllamaCallError) as raised:
-                        list(stream)
+                        list(deltas_for(stream))
 
                 self.assertEqual(raised.exception.kind, "invalid_response")
                 self.assertEqual(response.close_calls, 1)

@@ -146,18 +146,18 @@
 .course-workspace.course-locked .text-input:disabled,
 .course-workspace.course-locked select.text-input:disabled,
 .course-workspace.course-locked textarea.text-input:disabled {
-	background: #eceff3;
-	border-color: #c8cfd7;
-	color: #7d8894;
+	background: var(--rk-sunken);
+	border-color: var(--rk-border);
+	color: var(--rk-text-disabled);
 	cursor: not-allowed;
 	opacity: 1;
 }
 
 .course-workspace.course-locked .view-btn:disabled,
 .course-workspace.course-locked .list-go-btn:disabled {
-	background: #eceff3;
-	border-color: #c8cfd7;
-	color: #7d8894;
+	background: var(--rk-sunken);
+	border-color: var(--rk-border);
+	color: var(--rk-text-disabled);
 	cursor: not-allowed;
 	box-shadow: none;
 	filter: grayscale(0.2);
@@ -178,43 +178,169 @@
 }
 
 .course-key-error {
-	color: #991b1b;
+	color: var(--rk-danger);
 }
 
 .course-key-reveal {
 	display: grid;
-	gap: var(--space-sm);
+	gap: var(--space-md);
 	margin: var(--space-md) 0;
-	padding: var(--space-md);
-	border: 1px solid #d5a20b;
-	border-radius: var(--radius-md);
-	background: #fff9df;
+	padding: var(--space-lg);
+	border: 1px solid var(--rk-warning);
+	border-radius: var(--rk-radius-control);
+	background: var(--rk-warning-bg);
 }
 
 .course-key-reveal strong {
-	font-size: var(--font-size-sm);
-	color: #6b4f00;
+	font-size: var(--rk-text-md);
+	color: var(--rk-warning);
 }
 
 .course-key-reveal code {
 	display: block;
 	max-width: 100%;
-	padding: var(--space-sm);
-	border-radius: var(--radius-sm);
-	background: var(--color-bg-primary);
-	color: var(--color-text-primary);
+	padding: var(--space-md);
+	border: 1px solid var(--rk-border-control);
+	border-radius: var(--rk-radius-control);
+	background: var(--rk-surface);
+	color: var(--rk-text);
+	font-size: var(--rk-text-md);
 	overflow-wrap: anywhere;
 	user-select: all;
 }
 
 .course-key-reveal .course-key-copy-status {
 	margin: 0;
+	color: var(--rk-text);
+}
+
+/* --------- KEY CARD --------- */
+.home-panel-stack > .course-panel.key-slot,
+.course-panel.key-slot {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-md);
+	max-width: 720px;
+	margin-top: var(--space-lg);
+	padding: var(--space-xl);
+	border: 1px solid var(--rk-border);
+	border-radius: var(--rk-radius-card);
+	background: var(--rk-surface);
+}
+
+.key-slot-header {
+	display: flex;
+	align-items: center;
+	gap: var(--space-md);
+	flex-wrap: wrap;
+}
+
+.key-slot .course-key-reveal {
+	margin: 0;
+}
+
+.key-slot-field {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-xs);
+}
+
+.key-slot-label {
+	font-size: var(--rk-text-sm);
+	font-weight: var(--font-weight-semibold);
+	color: var(--rk-text);
+}
+
+.key-slot-value code {
+	font-size: var(--rk-text-sm);
+	color: var(--rk-text);
+	overflow-wrap: anywhere;
+}
+
+.home-panel-stack > .course-panel.key-slot > .course-inline-actions,
+.key-slot .course-inline-actions {
+	align-items: center;
+	align-self: stretch;
+}
+
+.key-slot .key-slot-field .text-input {
+	width: 100%;
+	max-width: 360px;
+}
+
+.key-slot-help {
+	margin-left: auto;
+	font-size: var(--rk-text-sm);
+	color: var(--rk-link);
+}
+
+.course-header-title {
+	display: flex;
+	align-items: center;
+	gap: var(--space-md);
+	flex-wrap: wrap;
 }
 
 .course-people-actions {
 	display: flex;
-	justify-content: flex-end;
+	align-items: center;
+	gap: var(--space-sm);
+	flex-wrap: wrap;
 	margin-bottom: var(--space-md);
+}
+
+.course-people-actions .course-people-search {
+	flex: 1 1 220px;
+	max-width: 320px;
+	min-height: var(--rk-control-md);
+}
+
+.course-people-count {
+	margin: 0 auto 0 var(--space-sm);
+	font-size: var(--rk-text-sm);
+	color: var(--rk-text-muted);
+}
+
+.course-person {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+}
+
+.course-person-name {
+	font-weight: var(--font-weight-semibold);
+	color: var(--rk-text);
+}
+
+.course-person-email {
+	font-size: var(--rk-text-sm);
+	color: var(--rk-text-muted);
+	overflow-wrap: anywhere;
+}
+
+.course-table-role-col {
+	width: 190px;
+}
+
+.course-table-keys-col {
+	width: 210px;
+}
+
+/* In the roster the limit and its Save button stay on one line at every width. */
+.course-people-table .course-group-add-row {
+	flex-direction: row;
+	align-items: center;
+}
+
+.course-people-table .course-person {
+	min-width: 200px;
+}
+
+.course-people-table .course-group-add-row .text-input {
+	min-width: 0;
+	width: 88px;
+	flex: 0 0 88px;
 }
 
 .course-row-split {
@@ -350,7 +476,7 @@
 .course-popout-backdrop {
 	position: fixed;
 	inset: 0;
-	background: rgba(2, 6, 23, 0.35);
+	background: var(--rk-backdrop);
 	display: flex;
 	align-items: center;
 	justify-content: center;

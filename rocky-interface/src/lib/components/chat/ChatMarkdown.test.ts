@@ -16,4 +16,22 @@ describe('ChatMarkdown', () => {
 		expect(body).not.toContain('<form');
 		expect(body).not.toContain('<button');
 	});
+
+	it('renders maths and leaves prices as text', () => {
+		const { body } = render(ChatMarkdown, {
+			props: { source: 'Binary search runs in $O(\\log n)$ time.\n\nIt costs $5 or $10.' }
+		});
+
+		expect(body).toContain('class="katex"');
+		expect(body).toContain('It costs $5 or $10.');
+	});
+
+	it('highlights a code block that names its language and escapes its contents', () => {
+		const { body } = render(ChatMarkdown, {
+			props: { source: '```python\ndef area(r):\n    return "<b>" + str(r)\n```' }
+		});
+
+		expect(body).toContain('hljs-keyword');
+		expect(body).not.toContain('<b>');
+	});
 });

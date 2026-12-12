@@ -13,11 +13,11 @@ from bson.errors import InvalidId
 from flask import Flask, jsonify, request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from rocky_common.course_keys import key_is_active, owner_key_limit
+from rocky_common.course_keys import key_is_active, owner_key_limit, is_integer, key_slot
 
 from backend.authz import get_requester, require_admin, require_internal_proxy, require_requester_identity
 from backend.course_actions import (
-    add_course_members,
+    KeyConflict, add_course_members,
     add_group_members,
     apply_course_metadata_patch,
     can_manage_api_keys,
@@ -25,7 +25,6 @@ from backend.course_actions import (
     can_manage_people,
     can_request_api_key,
     create_course_group,
-    delete_course_api_keys,
     filter_visible_courses,
     get_course_record,
     remove_course_member,
@@ -112,28 +111,21 @@ def _bad_request(message: str):
     return jsonify({"error": message}), 400
 
 
+@app.errorhandler(KeyConflict)
+@app.errorhandler(audit_handlers.AuditConflict)
+def _write_conflict(error):
+    return jsonify({"error": "Record changed. Refresh and retry."}), 409
+
+
 @app.errorhandler(audit_handlers.AuditBacklogFull)
 def _audit_unavailable(error):
     return jsonify({"error": "Audit logging is temporarily unavailable. Try again shortly."}), 503
 
 
 def _iter_course_api_keys(course: dict[str, Any]) -> list[dict[str, Any]]:
-    course_code = normalize_str(course.get("code"))
-    course_numeric_id = course.get("id") if isinstance(course.get("id"), int) else None
-    keys: list[dict[str, Any]] = []
-    for entry in api_keys.find():
-        if not isinstance(entry, dict):
-            continue
-        if course_numeric_id is not None:
-            if entry.get("course_id") != course_numeric_id:
-                continue
-        elif course_code:
-            if normalize_str(entry.get("c_id")) != course_code:
-                continue
-        else:
-            continue
-        keys.append(entry)
-    return keys
+    if not is_integer(course.get("id")) or course["id"] <= 0:
+        return []
+    return list(api_keys.find({"course_id": course["id"]}))
 
 
 def _get_active_course_api_key(course: dict[str, Any]):
@@ -145,19 +137,13 @@ def _get_active_course_api_key(course: dict[str, Any]):
     return None
 
 
-def _get_owner_key_limit(course: dict[str, Any], owner_type: str, owner_id: str) -> int:
-    return owner_key_limit(course, normalize_str(owner_type).lower() or "person", owner_id)
+def _get_owner_key_limit(course, owner_type, owner_id, account=None):
+    return owner_key_limit(course, owner_type, owner_id,
+                           admin_owner=bool(account and account.get("_id") and _user_role(account) == "admin"))
 
 
 def _serialize_api_key_summary(entry: dict[str, Any], course=None) -> dict[str, Any]:
-    slot_index = entry.get("slot_index") if isinstance(entry.get("slot_index"), int) else None
-    if slot_index is None or slot_index < 1:
-        key_name = normalize_str(entry.get("key_name"))
-        if key_name.startswith("key-") and key_name[4:].isdigit():
-            slot_index = int(key_name[4:])
-        else:
-            slot_index = 0
-
+    slot_index = key_slot(entry)
     return {
         "key_id": normalize_str(entry.get("key_id")),
         "owner_type": normalize_str(entry.get("owner_type")).lower() or "person",
@@ -222,7 +208,7 @@ def _resolve_user_record(user_id: str | None, email: str | None):
             return user
 
         whitelist_user = whitelist_users.find_one({"email": normalized_email})
-        if whitelist_user:
+        if whitelist_user and not whitelist_user.get("removed_at"):
             return {
                 "id": normalize_str(whitelist_user.get("id")),
                 "first_name": normalize_str(whitelist_user.get("first_name")),
@@ -248,7 +234,7 @@ def _resolve_user_record(user_id: str | None, email: str | None):
                 return user
 
         whitelist_user = whitelist_users.find_one({"id": normalized_user_id})
-        if whitelist_user:
+        if whitelist_user and not whitelist_user.get("removed_at"):
             return {
                 "id": normalize_str(whitelist_user.get("id") or whitelist_user.get("_id")),
                 "first_name": normalize_str(whitelist_user.get("first_name")),
@@ -292,11 +278,13 @@ def reject_inactive_requester():
     if request.path in allowed_paths:
         return None
 
-    email, _ = get_requester()
+    email, admin = get_requester()
     if not email:
         return None
 
     user_record = _resolve_user_record(None, email)
+    if admin and (not user_record or not user_record.get("_id") or _user_role(user_record) != "admin"):
+        return jsonify({"error": "Administrator access is no longer available."}), 403
     if user_record is not None and not _is_user_active(user_record):
         return jsonify({
             "error": {
@@ -405,59 +393,15 @@ def _sanitize_user_settings(raw: Any):
 
 
 def _get_settings_for_user(user_record: dict[str, Any]):
-    current = _sanitize_user_settings(user_record.get("settings"))
-    existing = users.find_one({"id": user_record["id"]})
-    if existing:
-        users.update_one(
-            {"id": user_record["id"]},
-            {
-                "$set": {
-                    "settings": current,
-                }
-            },
-        )
-    else:
-        created_at = datetime.now(timezone.utc).isoformat()
-        users.insert_one(
-            {
-                "id": user_record["id"],
-                "first_name": normalize_str(user_record.get("first_name")),
-                "last_name": normalize_str(user_record.get("last_name")),
-                "email": normalize_str(user_record.get("email")).lower(),
-                "is_admin": bool(user_record.get("is_admin")),
-                "is_active": _is_user_active(user_record),
-                "created_at": user_record.get("created_at") or created_at,
-                "settings": current,
-            }
-        )
-    return current
+    return _sanitize_user_settings(user_record.get("settings"))
 
 
-def _upsert_settings_for_user(user_record: dict[str, Any], settings_payload: dict[str, Any]):
-    existing = users.find_one({"id": user_record["id"]})
-    if existing:
-        users.update_one(
-            {"id": user_record["id"]},
-            {
-                "$set": {
-                    "settings": settings_payload,
-                }
-            },
-        )
-    else:
-        created_at = datetime.now(timezone.utc).isoformat()
-        users.insert_one(
-            {
-                "id": user_record["id"],
-                "first_name": normalize_str(user_record.get("first_name")),
-                "last_name": normalize_str(user_record.get("last_name")),
-                "email": normalize_str(user_record.get("email")).lower(),
-                "is_admin": bool(user_record.get("is_admin")),
-                "is_active": _is_user_active(user_record),
-                "created_at": user_record.get("created_at") or created_at,
-                "settings": settings_payload,
-            }
-        )
+def _upsert_settings_for_user(user_record, key, value):
+    collection = users if user_record.get("_id") else whitelist_users
+    target = {"id": user_record["id"], "email": user_record["email"]}
+    if not collection.update_one(target, {"$set": {f"settings.{key}": value}}).matched_count:
+        raise audit_handlers.AuditConflict()
+    return _get_settings_for_user(collection.find_one(target) or {})
 
 
 def seed_database(payload: dict[str, Any]) -> dict[str, int]:
@@ -518,7 +462,6 @@ def _route_deps() -> dict[str, Any]:
         "update_course_instructor_key_limit": update_course_instructor_key_limit,
         "update_course_instructor_handout_limit": update_course_instructor_handout_limit,
         "update_course_group_key_limit": update_course_group_key_limit,
-        "delete_course_api_keys": delete_course_api_keys,
         "regenerate_course_api_key": regenerate_course_api_key,
         "resolve_course_key_owner": resolve_course_key_owner,
         "reconcile_course_members_for_user": reconcile_course_members_for_user,
@@ -711,6 +654,11 @@ def list_course_api_keys_route(course_id):
 @app.route("/courses/<course_id>/api-key/regenerate", methods=["POST"])
 def regenerate_course_api_key_route(course_id):
     return course_handlers.regenerate_course_api_key_route(_route_deps(), course_id)
+
+
+@app.route("/courses/<course_id>/api-keys", methods=["DELETE"])
+def delete_all_course_keys(course_id):
+    return course_handlers.delete_all_course_keys(_route_deps(), course_id)
 
 
 @app.route("/courses/<course_id>/api-key", methods=["DELETE"])

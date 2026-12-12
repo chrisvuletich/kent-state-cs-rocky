@@ -142,6 +142,7 @@ class ApiTelemetryTests(unittest.TestCase):
         rocky.api_keys_col = database["keys"]
         rocky.courses_col = database["courses"]
         rocky.users_col = database["users"]
+        rocky.users_col.insert_one({"_id": "database-user-id", "is_active": True})
         rocky.courses_col.insert_one({
             "id": 44001, "is_active": True,
             "members": [{"id": "private-user-id", "email": "private.user@kent.edu", "key_limit": 1}],

@@ -1,0 +1,441 @@
+/* ============================================================================
+   SHARED UI COMPONENTS - canonical styles for src/lib/components/ui
+   ============================================================================
+   Every rule here uses the --rk-* tokens only, so light and dark stay in step.
+   Do not restyle these classes from a view; add a variant here instead.
+   ============================================================================ */
+
+/* --------- BUTTON --------- */
+.rk-button {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: var(--space-sm);
+	min-height: var(--rk-control-md);
+	padding: 0 var(--space-lg);
+	border: 1px solid transparent;
+	border-radius: var(--rk-radius-control);
+	font-family: inherit;
+	font-size: var(--rk-text-md);
+	font-weight: var(--font-weight-semibold);
+	line-height: 1.2;
+	text-decoration: none;
+	white-space: nowrap;
+	cursor: pointer;
+	transition:
+		background-color var(--transition-fast),
+		border-color var(--transition-fast),
+		color var(--transition-fast);
+}
+
+.rk-button--sm {
+	min-height: var(--rk-control-sm);
+	padding: 0 var(--space-md);
+	font-size: var(--rk-text-sm);
+}
+
+.rk-button--lg {
+	min-height: var(--rk-control-lg);
+	padding: 0 18px;
+}
+
+.rk-button--primary {
+	background: var(--rk-brand);
+	color: var(--rk-on-brand);
+}
+
+.rk-button--primary:hover {
+	background: var(--rk-brand-hover);
+}
+
+.rk-button--secondary {
+	background: var(--rk-surface);
+	border-color: var(--rk-border-control);
+	color: var(--rk-text);
+	font-weight: var(--font-weight-medium);
+}
+
+.rk-button--secondary:hover {
+	background: var(--rk-sunken);
+}
+
+.rk-button--quiet {
+	background: transparent;
+	color: var(--rk-brand);
+	padding: 0 var(--space-md);
+}
+
+.rk-button--quiet:hover {
+	background: var(--rk-brand-tint);
+}
+
+.rk-button--danger {
+	background: var(--rk-danger-solid);
+	color: var(--rk-on-danger);
+}
+
+.rk-button--danger:hover {
+	background: var(--rk-danger-solid-hover);
+}
+
+.rk-button--danger-quiet {
+	background: var(--rk-surface);
+	border-color: var(--rk-border-control);
+	color: var(--rk-danger);
+	font-weight: var(--font-weight-medium);
+}
+
+.rk-button--danger-quiet:hover {
+	background: var(--rk-danger-bg);
+}
+
+.rk-button:disabled,
+.rk-button[aria-disabled='true'] {
+	background: var(--rk-sunken);
+	border-color: var(--rk-border);
+	color: var(--rk-text-disabled);
+	font-weight: var(--font-weight-medium);
+	cursor: not-allowed;
+}
+
+.rk-button__spinner {
+	width: 14px;
+	height: 14px;
+	border: 2px solid currentColor;
+	border-right-color: transparent;
+	border-radius: 50%;
+	animation: rk-spin 0.7s linear infinite;
+}
+
+@keyframes rk-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+/* --------- FIELD --------- */
+.rk-field {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	min-width: 0;
+}
+
+.rk-field__label {
+	font-size: var(--rk-text-md);
+	font-weight: var(--font-weight-semibold);
+	color: var(--rk-text);
+}
+
+.rk-field__control {
+	width: 100%;
+	min-height: var(--rk-control-md);
+	padding: 0 var(--space-md);
+	border: 1px solid var(--rk-border-control);
+	border-radius: var(--rk-radius-control);
+	background: var(--rk-surface);
+	color: var(--rk-text);
+	font-family: inherit;
+	/* 16px stops phones from zooming the page when a field takes focus. */
+	font-size: var(--rk-text-lg);
+}
+
+.rk-field__control::placeholder {
+	color: var(--rk-text-muted);
+}
+
+.rk-field__control:disabled {
+	background: var(--rk-sunken);
+	color: var(--rk-text-disabled);
+	cursor: not-allowed;
+}
+
+.rk-field__control[aria-invalid='true'] {
+	border-color: var(--rk-danger);
+	box-shadow: inset 0 0 0 1px var(--rk-danger);
+}
+
+.rk-field__help {
+	font-size: var(--rk-text-sm);
+	color: var(--rk-text-muted);
+}
+
+.rk-field__error {
+	font-size: var(--rk-text-sm);
+	font-weight: var(--font-weight-medium);
+	color: var(--rk-danger);
+}
+
+/* --------- BADGE --------- */
+.rk-badge {
+	display: inline-block;
+	padding: 2px 10px;
+	border-radius: var(--rk-radius-pill);
+	font-size: var(--rk-text-sm);
+	font-weight: var(--font-weight-semibold);
+	line-height: 1.5;
+	white-space: nowrap;
+}
+
+.rk-badge--neutral {
+	background: var(--rk-sunken);
+	color: var(--rk-text-muted);
+}
+
+.rk-badge--success {
+	background: var(--rk-success-bg);
+	color: var(--rk-success);
+}
+
+.rk-badge--warning {
+	background: var(--rk-warning-bg);
+	color: var(--rk-warning);
+}
+
+.rk-badge--danger {
+	background: var(--rk-danger-bg);
+	color: var(--rk-danger);
+}
+
+.rk-badge--info {
+	background: var(--rk-brand-tint);
+	color: var(--rk-brand);
+}
+
+/* --------- TABS (links, so the open tab lives in the URL) --------- */
+.rk-tabs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--space-xs);
+	border-bottom: 1px solid var(--rk-border);
+}
+
+.rk-tabs__link {
+	display: flex;
+	align-items: center;
+	min-height: var(--rk-control-md);
+	padding: 0 14px;
+	margin-bottom: -1px;
+	border-bottom: 2px solid transparent;
+	color: var(--rk-text-muted);
+	font-size: var(--rk-text-md);
+	font-weight: var(--font-weight-medium);
+	text-decoration: none;
+}
+
+.rk-tabs__link:hover {
+	color: var(--rk-text);
+}
+
+.rk-tabs__link[aria-current='page'] {
+	border-bottom-color: var(--rk-brand);
+	color: var(--rk-brand);
+	font-weight: var(--font-weight-semibold);
+}
+
+/* --------- DIALOG --------- */
+.rk-dialog {
+	width: min(440px, calc(100vw - 32px));
+	max-height: calc(100dvh - 32px);
+	padding: 0;
+	border: 1px solid var(--rk-border-control);
+	border-radius: var(--rk-radius-card);
+	background: var(--rk-surface);
+	color: var(--rk-text);
+	box-shadow: var(--rk-shadow-raised);
+}
+
+.rk-dialog::backdrop {
+	background: var(--rk-backdrop);
+}
+
+.rk-dialog__body {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: var(--space-2xl);
+}
+
+.rk-dialog__title {
+	font-size: var(--rk-text-lg);
+	font-weight: var(--font-weight-semibold);
+	line-height: 1.4;
+}
+
+.rk-dialog__content {
+	font-size: var(--rk-text-md);
+	color: var(--rk-text-muted);
+	line-height: 1.5;
+}
+
+.rk-dialog__actions {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: var(--space-sm);
+	padding-top: var(--space-sm);
+}
+
+/* --------- TOAST --------- */
+.rk-toaster {
+	position: fixed;
+	left: 50%;
+	bottom: var(--space-2xl);
+	z-index: var(--rk-z-toast);
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-sm);
+	width: min(420px, calc(100vw - 32px));
+	transform: translateX(-50%);
+	pointer-events: none;
+}
+
+.rk-toast {
+	display: flex;
+	align-items: center;
+	gap: var(--space-md);
+	padding: 10px 10px 10px var(--space-lg);
+	border-radius: 10px;
+	background: var(--rk-toast-bg);
+	color: var(--rk-toast-text);
+	font-size: var(--rk-text-md);
+	box-shadow: var(--rk-shadow-raised);
+	pointer-events: auto;
+}
+
+.rk-toast__message {
+	flex: 1;
+	min-width: 0;
+}
+
+.rk-toast__button {
+	min-height: var(--rk-control-sm);
+	padding: 0 var(--space-md);
+	border: 0;
+	border-radius: var(--radius-sm);
+	background: transparent;
+	color: var(--rk-toast-text);
+	font-size: var(--rk-text-md);
+	font-weight: var(--font-weight-semibold);
+}
+
+.rk-toast__button--action {
+	color: var(--rk-toast-action);
+}
+
+.rk-toast__button:focus-visible {
+	outline-color: var(--rk-toast-text);
+}
+
+/* --------- EMPTY STATE --------- */
+.rk-empty {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 6px;
+	padding: var(--space-xl);
+	border: 1px dashed var(--rk-border-control);
+	border-radius: var(--rk-radius-card);
+	color: var(--rk-text);
+}
+
+.rk-empty__title {
+	font-size: var(--rk-text-lg);
+	font-weight: var(--font-weight-semibold);
+}
+
+.rk-empty__description {
+	font-size: var(--rk-text-md);
+	color: var(--rk-text-muted);
+}
+
+.rk-empty__actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--space-sm);
+	padding-top: 6px;
+}
+
+/* --------- SKELETON --------- */
+.rk-skeleton {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.rk-skeleton__line {
+	height: 12px;
+	border-radius: 6px;
+	background: var(--rk-skeleton);
+	animation: rk-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes rk-pulse {
+	50% {
+		opacity: 0.5;
+	}
+}
+
+/* --------- TABLE --------- */
+.rk-table-wrap {
+	overflow-x: auto;
+	border: 1px solid var(--rk-border);
+	border-radius: var(--rk-radius-card);
+	background: var(--rk-surface);
+}
+
+.rk-table {
+	width: 100%;
+	border-collapse: separate;
+	border-spacing: 0;
+	font-size: var(--rk-text-md);
+	color: var(--rk-text);
+}
+
+.rk-table th,
+.rk-table td {
+	padding: 10px var(--space-lg);
+	border: 0;
+	border-bottom: 1px solid var(--rk-border);
+	background: transparent;
+	text-align: left;
+	vertical-align: middle;
+}
+
+.rk-table thead th {
+	background: var(--rk-sunken);
+	color: var(--rk-text-muted);
+	font-size: var(--rk-text-sm);
+	font-weight: var(--font-weight-semibold);
+	white-space: nowrap;
+}
+
+.rk-table tbody th {
+	font-weight: var(--font-weight-semibold);
+	color: var(--rk-text);
+}
+
+.rk-table tbody tr:last-child > * {
+	border-bottom: 0;
+}
+
+.rk-table tr:hover {
+	background: transparent;
+}
+
+.rk-table tbody tr:hover > * {
+	background: var(--rk-row-hover);
+}
+
+.rk-table tbody tr[aria-selected='true'] > * {
+	background: var(--rk-row-selected);
+}
+
+.rk-table .rk-table__num {
+	text-align: right;
+	font-variant-numeric: tabular-nums;
+}
+
+.rk-table .rk-table__muted {
+	color: var(--rk-text-muted);
+}

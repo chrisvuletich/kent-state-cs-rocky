@@ -5,13 +5,17 @@ from datetime import datetime, timezone
 from typing import Any
 
 from flask import current_app, jsonify, request
+from rocky_common.course_ids import reserve_course_id
+from rocky_common.course_keys import owner_revision, key_slot, key_is_active, is_integer
+from backend.api_key_generator import hash_api_key
 from backend.course_actions import (
+    key_guard, save_key, KeyConflict, reconcile_person_keys,
     save_course_changes, update_group_join_settings, update_course_group_key_limit,
     validate_group_name,
 )
 from backend.route_handlers.audit import (
     AuditBacklogFull, PENDING_COURSE_AUDIT, build_audit_event,
-    flush_course_audit, stage_course_audit,
+    flush_course_audit, stage_course_audit, flush_audit, audited_update,
 )
 
 
@@ -135,13 +139,9 @@ def _revoke_course_owner_keys(
         "owner_type": normalize_str(owner_type).lower(),
         "owner_id": {"$in": sorted(normalized_owner_ids)},
     }
-    if isinstance(course.get("id"), int):
-        lookup["course_id"] = course["id"]
-    else:
-        course_code = normalize_str(course.get("code"))
-        if not course_code:
-            return 0
-        lookup["c_id"] = course_code
+    if not is_integer(course.get("id")):
+        return 0
+    lookup["course_id"] = course["id"]
 
     revoked_at = datetime.now(timezone.utc).isoformat()
     revoked_count = 0
@@ -150,16 +150,47 @@ def _revoke_course_owner_keys(
             continue
         if not key_entry.get("hash") and key_entry.get("deleted_at"):
             continue
-        updated_key = dict(key_entry)
-        updated_key["hash"] = ""
-        updated_key["is_active"] = False
-        updated_key["disabled_reason"] = "membership"
-        updated_key["deleted_at"] = revoked_at
-        api_keys_collection.replace_one({"_id": key_entry.get("_id")}, updated_key)
-        revoked_count += 1
+        if key_entry.get("owner_revision", 0) != owner_revision(course, owner_type, key_entry["owner_id"]):
+            continue
+        revoked_count += api_keys_collection.update_one(key_guard(key_entry), {"$set": {
+            "hash": "", "is_active": False, "disabled_reason": "membership", "deleted_at": revoked_at,
+        }}).modified_count
     return revoked_count
 
 
+
+
+def _cleanup_keys(course, api_keys, kind, aliases, normalize):
+    # Revocation already committed with the roster. Never affect a newer issue.
+    try:
+        _revoke_course_owner_keys(course, api_keys, kind, aliases, normalize)
+    except Exception as error:
+        current_app.logger.warning("key.cleanup_pending error_type=%s", type(error).__name__)
+
+
+def _key_target(data, *, explicit=False):
+    """Accept either naming convention but never silently choose between owners."""
+    types = [data[k] for k in ("ownerType", "owner_type") if k in data]
+    ids = [data[k] for k in ("ownerId", "owner_id", "groupId", "group_id") if k in data]
+    if any(not isinstance(v, str) or not v.strip() for v in types + ids):
+        return None
+    if explicit and not (types and ids):
+        return None
+    kinds = {v.strip().lower() for v in types} or {"person"}
+    owners = {v.strip().lower() for v in ids}
+    if len(kinds) != 1 or len(owners) > 1 or not kinds <= {"person", "group"}:
+        return None
+    kind = kinds.pop()
+    if kind != "group" and ("groupId" in data or "group_id" in data):
+        return None
+    return kind, next(iter(owners), "")
+
+
+def _slot(data, default=None):
+    values = [data[k] for k in ("slotIndex", "slot_index") if k in data]
+    if not values:
+        return default
+    return values[0] if all(is_integer(v) and 0 < v <= 2**31 and v == values[0] for v in values) else None
 
 
 def create_course(deps: dict[str, Any]):
@@ -179,14 +210,9 @@ def create_course(deps: dict[str, Any]):
     if error:
         return _bad_request(error)
 
-    if "id" in cleaned:
-        if courses.find_one({"id": cleaned["id"]}) is not None:
-            return _bad_request("Course id already exists.")
-    if "id" not in cleaned:
-        existing_ids = [course.get("id", 0) for course in courses.find() if isinstance(course.get("id"), int)]
-        cleaned["id"] = (max(existing_ids) if existing_ids else 0) + 1
-
     try:
+        initial_members = cleaned.pop("members", [])
+        deps["add_course_members"](cleaned, users, initial_members, True, creating=True)
         cleaned = apply_course_metadata_patch(
             cleaned,
             users,
@@ -199,8 +225,11 @@ def create_course(deps: dict[str, Any]):
     except ValueError as exc:
         return _bad_request("Unable to process course metadata.")
 
-    courses.insert_one(cleaned)
-    deps["record_audit_event"](
+    try:
+        cleaned["id"] = reserve_course_id(courses.database, cleaned.get("id"))
+    except ValueError as error:
+        return _bad_request(str(error))
+    event = build_audit_event(
         deps,
         "course-created",
         course=cleaned,
@@ -208,6 +237,9 @@ def create_course(deps: dict[str, Any]):
         target_id=cleaned.get("id"),
         changes={"code": cleaned.get("code"), "name": cleaned.get("name"), "semester": cleaned.get("semester")},
     )
+    stage_course_audit({}, cleaned, [event])
+    cleaned["_id"] = courses.insert_one(cleaned).inserted_id
+    flush_course_audit(deps, cleaned["_id"])
     return jsonify(_serialize_value(cleaned)), 201
 
 
@@ -231,7 +263,7 @@ def get_courses(deps: dict[str, Any]):
         _attach_course_key_state(
             _with_resolved_member_names(_serialize_value(course), users_by_id, users_by_email, normalize_str)
         )
-        for course in courses.find()
+        for course in courses.find() if not course.get("deleted_at")
     ]
     return jsonify(filter_visible_courses(result, requester_id or email, is_admin))
 
@@ -301,16 +333,21 @@ def patch_course_metadata(deps: dict[str, Any], course_id: str):
     except ValueError as exc:
         return _bad_request("Unable to update course metadata.")
 
-    if not save_course_changes(courses, course, updated):
-        return _course_write_conflict()
-    deps["record_audit_event"](
+    event = build_audit_event(
         deps,
         "course-metadata-updated",
         course=updated,
         target_type="course",
         target_id=updated.get("id"),
-        changes={key: updated.get(key) for key in data},
+        changes={key: {"before": course.get(key), "after": updated.get(key)}
+                 for key in ("instructor_id", "instructor_email", "ta_ids", "ta_emails",
+                             "name", "code", "semester", "color")
+                 if course.get(key) != updated.get(key)},
     )
+    stage_course_audit(course, updated, [event])
+    if not save_course_changes(courses, course, updated):
+        return _course_write_conflict()
+    flush_course_audit(deps, course["_id"])
     return jsonify(_serialize_value(updated))
 
 
@@ -336,16 +373,18 @@ def update_course_status_route(deps: dict[str, Any], course_id: str):
         return _bad_request("is_active must be a boolean.")
 
     updated = {**deepcopy(course), "is_active": data["is_active"]}
-    if not save_course_changes(courses, course, updated):
-        return _course_write_conflict()
-    deps["record_audit_event"](
+    event = build_audit_event(
         deps,
         "course-status-updated",
         course=updated,
         target_type="course",
         target_id=updated.get("id"),
-        changes={"is_active": data["is_active"]},
+        changes={"is_active": {"before": course.get("is_active", True), "after": data["is_active"]}},
     )
+    stage_course_audit(course, updated, [event])
+    if not save_course_changes(courses, course, updated):
+        return _course_write_conflict()
+    flush_course_audit(deps, course["_id"])
     return jsonify(_serialize_value(updated))
 
 
@@ -354,7 +393,6 @@ def delete_course(deps: dict[str, Any], course_id: str):
     get_course_record = deps["get_course_record"]
     courses = deps["courses"]
     api_keys = deps["api_keys"]
-    delete_course_api_keys = deps["delete_course_api_keys"]
 
     ok, err = require_admin()
     if not ok:
@@ -369,23 +407,27 @@ def delete_course(deps: dict[str, Any], course_id: str):
     course = get_course_record(courses, course_id)
     if not course or course.get(PENDING_COURSE_AUDIT):
         return _course_write_conflict()
-    # A concurrent join must either win with its durable event or fail its CAS.
-    # Exact _id still targets at most one document. Mongita's delete_one fast
-    # path ignores additional predicates; delete_many checks the entire filter.
-    deleted = courses.delete_many({
-        "_id": course["_id"], PENDING_COURSE_AUDIT: {"$eq": course.get(PENDING_COURSE_AUDIT)},
-    })
-    if not deleted.deleted_count:
+    # The inactive tombstone is the commit point. Never erase pending key events.
+    keys = deps["_iter_course_api_keys"](course)
+    active_count = sum(bool(key.get("hash")) and key_is_active(key, users=deps["users"], course=course)
+                       for key in keys)
+    event = build_audit_event(deps, "course-deleted", course=course, target_type="course",
+        target_id=course["id"], changes={"code": course.get("code"), "name": course.get("name"),
+                                        "keys_invalidated": active_count})
+    updated = dict(course, is_active=False, deleted_at=datetime.now(timezone.utc).isoformat())
+    stage_course_audit(course, updated, [event])
+    if not save_course_changes(courses, course, updated):
         return _course_write_conflict()
-    deleted_keys = delete_course_api_keys(course, api_keys)
-    deps["record_audit_event"](
-        deps,
-        "course-deleted",
-        course=course,
-        target_type="course",
-        target_id=course.get("id"),
-        changes={"code": course.get("code"), "name": course.get("name"), "deleted_keys": deleted_keys},
-    )
+    try:
+        if flush_course_audit(deps, course["_id"]):
+            courses.delete_many({"_id": course["_id"], "deleted_at": updated["deleted_at"],
+                                 PENDING_COURSE_AUDIT: {"$eq": []}})
+        for key in keys:
+            if not key.get(PENDING_COURSE_AUDIT):
+                api_keys.delete_many(key_guard(key))
+    except Exception as error:
+        # The tombstone already prevents access; a retry would report a misleading 404.
+        current_app.logger.warning("course.cleanup_pending error_type=%s", type(error).__name__)
     return jsonify({"message": "Course deleted"})
 
 
@@ -430,21 +472,21 @@ def add_course_members_route(deps: dict[str, Any], course_id: str):
     except ValueError as exc:
         return _bad_request("Unable to add course members.")
 
+    normalize_str = deps["normalize_str"]
+    # Filling in a display name or linking an existing enrollment is not an addition.
+    old_aliases = {normalize_str(m.get(field)).lower() for m in course.get("members", [])
+                   for field in ("email", "id") if m.get(field)}
+    changed = [m.get("id") or m.get("email") for m in updated["members"]
+               if not any(normalize_str(m.get(field)).lower() in old_aliases for field in ("email", "id"))]
+    events = [
+        build_audit_event(deps, "course-members-added", course=updated, target_type="course-members",
+                          target_id=course["id"], changes={"members": changed[i:i + 100]})
+        for i in range(0, len(changed), 100)
+    ]
+    stage_course_audit(course, updated, events)
     if not save_course_changes(courses, course, updated):
         return _course_write_conflict()
-    added_identifiers = [
-        (member.get("id") or member.get("email"))
-        for member in (members_payload or [])
-        if isinstance(member, dict)
-    ]
-    deps["record_audit_event"](
-        deps,
-        "course-members-added",
-        course=updated,
-        target_type="course-members",
-        target_id=",".join(str(value) for value in added_identifiers if value),
-        changes={"members": added_identifiers},
-    )
+    flush_course_audit(deps, course["_id"])
     return jsonify(_serialize_value(updated))
 
 
@@ -504,36 +546,19 @@ def remove_course_member_route(deps: dict[str, Any], course_id: str):
     except ValueError as exc:
         return _bad_request("Unable to remove course member.")
 
+    if len(updated["members"]) == len(course.get("members", [])):
+        return jsonify(_serialize_value(course))
+    event = build_audit_event(
+        deps, "course-member-removed", course=updated, target_type="course-member",
+        target_id=target_member_id, changes={"affected_groups": sorted(affected_group_ids)},
+    )
+    stage_course_audit(course, updated, [event])
     if not save_course_changes(courses, course, updated):
         return _course_write_conflict()
-    revoked_person_keys = _revoke_course_owner_keys(
-        course,
-        api_keys,
-        "person",
-        member_aliases,
-        normalize_str,
-    )
-    revoked_group_keys = sum(
-        _revoke_course_owner_keys(
-            course,
-            api_keys,
-            "group",
-            {group_id},
-            normalize_str,
-        )
-        for group_id in affected_group_ids
-    )
-    deps["record_audit_event"](
-        deps,
-        "course-member-removed",
-        course=updated,
-        target_type="course-member",
-        target_id=target_member_id,
-        changes={
-            "revoked_person_keys": revoked_person_keys,
-            "revoked_group_keys": revoked_group_keys,
-        },
-    )
+    flush_course_audit(deps, course["_id"])
+    _cleanup_keys(course, api_keys, "person", member_aliases, normalize_str)
+    for group_id in affected_group_ids:
+        _cleanup_keys(course, api_keys, "group", {group_id}, normalize_str)
     return jsonify(_serialize_value(updated))
 
 
@@ -631,7 +656,7 @@ def manage_course_group_route(deps: dict[str, Any], course_id: str, group_id: st
                     data.get("self_join_enabled", group.get("self_join_enabled", False)),
                     data.get("max_members", group.get("max_members")))
             if "key_limit" in data:
-                if type(data["key_limit"]) is not int:
+                if not is_integer(data["key_limit"]):
                     raise ValueError("key_limit must be a whole number.")
                 update_course_group_key_limit(updated, group_id, data["key_limit"])
         except ValueError as exc:
@@ -797,7 +822,7 @@ def join_course_group_route(deps: dict[str, Any], course_id: str, group_id: str)
             if group.get("self_join_enabled") is not True:
                 return jsonify({"error": "This group is not open for self-joining."}), 403
             limit = group.get("max_members")
-            if type(limit) is int and len(existing) >= limit:
+            if is_integer(limit) and len(existing) >= limit:
                 return jsonify({"error": "This group is full. Choose another group or contact your instructor."}), 409
 
         updated = deepcopy(course)
@@ -880,30 +905,16 @@ def remove_group_member_route(deps: dict[str, Any], course_id: str, group_id: st
     except ValueError as exc:
         return _bad_request("Unable to remove group member.")
 
+    event = build_audit_event(
+        deps, "course-group-member-removed", course=updated, target_type="group",
+        target_id=group_id, changes={"member_id": target_member_id, "removed": member_was_in_group},
+    )
+    stage_course_audit(course, updated, [event])
     if not save_course_changes(courses, course, updated):
         return _course_write_conflict()
-    revoked_group_keys = (
-        _revoke_course_owner_keys(
-            course,
-            api_keys,
-            "group",
-            {normalize_str(group_id).lower()},
-            normalize_str,
-        )
-        if member_was_in_group
-        else 0
-    )
-    deps["record_audit_event"](
-        deps,
-        "course-group-member-removed",
-        course=updated,
-        target_type="group",
-        target_id=group_id,
-        changes={
-            "member_id": target_member_id,
-            "revoked_group_keys": revoked_group_keys,
-        },
-    )
+    flush_course_audit(deps, course["_id"])
+    if member_was_in_group:
+        _cleanup_keys(course, api_keys, "group", {normalize_str(group_id).lower()}, normalize_str)
     return jsonify(_serialize_value(updated))
 
 
@@ -961,7 +972,7 @@ def update_member_key_limit_route(deps: dict[str, Any], course_id: str, member_i
         return _bad_request("Request body must be a JSON object.")
 
     key_limit = data.get("keyLimit") if "keyLimit" in data else data.get("key_limit")
-    if not isinstance(key_limit, int) or key_limit < 0:
+    if not is_integer(key_limit) or key_limit < 0:
         return _bad_request("keyLimit must be an integer >= 0.")
 
     try:
@@ -969,17 +980,18 @@ def update_member_key_limit_route(deps: dict[str, Any], course_id: str, member_i
     except ValueError as exc:
         return _bad_request("keyLimit cannot exceed the course limit.")
 
-    if not save_course_changes(courses, course, updated):
-        return _course_write_conflict()
-
-    deps["record_audit_event"](
+    event = build_audit_event(
         deps,
         "course-member-key-limit-updated",
         course=updated,
         target_type="course-member",
         target_id=member_id,
-        changes={"key_limit": key_limit},
+        changes={"key_limit": {"before": target_member.get("key_limit", 1), "after": key_limit}},
     )
+    stage_course_audit(course, updated, [event])
+    if not save_course_changes(courses, course, updated):
+        return _course_write_conflict()
+    flush_course_audit(deps, course["_id"])
     return jsonify(_serialize_value(updated))
 
 
@@ -1018,7 +1030,7 @@ def update_instructor_handout_limit_route(deps: dict[str, Any], course_id: str):
         if "instructorHandoutLimit" in data
         else data.get("instructor_handout_limit")
     )
-    if not isinstance(handout_limit, int) or handout_limit < 0:
+    if not is_integer(handout_limit) or handout_limit < 0:
         return _bad_request("instructorHandoutLimit must be an integer >= 0.")
 
     try:
@@ -1026,17 +1038,18 @@ def update_instructor_handout_limit_route(deps: dict[str, Any], course_id: str):
     except ValueError:
         return _bad_request("Unable to update instructor handout limit.")
 
-    if not save_course_changes(courses, course, updated):
-        return _course_write_conflict()
-
-    deps["record_audit_event"](
+    event = build_audit_event(
         deps,
         "course-instructor-handout-limit-updated",
         course=updated,
         target_type="course",
         target_id=updated.get("id"),
-        changes={"instructor_handout_limit": handout_limit},
+        changes={"instructor_handout_limit": {"before": course.get("instructor_handout_limit", 2), "after": handout_limit}},
     )
+    stage_course_audit(course, updated, [event])
+    if not save_course_changes(courses, course, updated):
+        return _course_write_conflict()
+    flush_course_audit(deps, course["_id"])
     return jsonify(_serialize_value(updated))
 
 
@@ -1071,7 +1084,7 @@ def update_instructor_key_limit_route(deps: dict[str, Any], course_id: str):
         return _bad_request("Request body must be a JSON object.")
 
     key_limit = data.get("instructorKeyLimit") if "instructorKeyLimit" in data else data.get("instructor_key_limit")
-    if not isinstance(key_limit, int) or key_limit < 0:
+    if not is_integer(key_limit) or key_limit < 0:
         return _bad_request("instructorKeyLimit must be an integer >= 0.")
 
     try:
@@ -1079,17 +1092,18 @@ def update_instructor_key_limit_route(deps: dict[str, Any], course_id: str):
     except ValueError:
         return _bad_request("Unable to update instructor key limit.")
 
-    if not save_course_changes(courses, course, updated):
-        return _course_write_conflict()
-
-    deps["record_audit_event"](
+    event = build_audit_event(
         deps,
         "course-instructor-key-limit-updated",
         course=updated,
         target_type="course",
         target_id=updated.get("id"),
-        changes={"instructor_key_limit": key_limit},
+        changes={"instructor_key_limit": {"before": course.get("instructor_key_limit", 2), "after": key_limit}},
     )
+    stage_course_audit(course, updated, [event])
+    if not save_course_changes(courses, course, updated):
+        return _course_write_conflict()
+    flush_course_audit(deps, course["_id"])
     return jsonify({"message": "Instructor key limit updated successfully."})
 
 
@@ -1124,7 +1138,7 @@ def update_group_key_limit_route(deps: dict[str, Any], course_id: str, group_id:
         return _bad_request("Request body must be a JSON object.")
 
     key_limit = data.get("keyLimit") if "keyLimit" in data else data.get("key_limit")
-    if not isinstance(key_limit, int) or key_limit < 0:
+    if not is_integer(key_limit) or key_limit < 0:
         return _bad_request("keyLimit must be an integer >= 0.")
 
     try:
@@ -1132,17 +1146,21 @@ def update_group_key_limit_route(deps: dict[str, Any], course_id: str, group_id:
     except ValueError as exc:
         return _bad_request("Unable to update group key limit.")
 
-    if not save_course_changes(courses, course, updated):
-        return _course_write_conflict()
-
-    deps["record_audit_event"](
+    event = build_audit_event(
         deps,
         "course-group-key-limit-updated",
         course=updated,
         target_type="group",
         target_id=group_id,
-        changes={"key_limit": key_limit},
+        changes={"key_limit": {
+            "before": next(g.get("key_limit", 1) for g in course["groups"] if g["id"] == group_id),
+            "after": key_limit,
+        }},
     )
+    stage_course_audit(course, updated, [event])
+    if not save_course_changes(courses, course, updated):
+        return _course_write_conflict()
+    flush_course_audit(deps, course["_id"])
     return jsonify(_serialize_value(updated))
 
 
@@ -1223,7 +1241,7 @@ def regenerate_course_api_key_route(deps: dict[str, Any], course_id: str):
     email, is_admin = identity
 
     data = request.get_json(silent=True)
-    if data is None:
+    if data is None and not request.get_data():
         data = {}
     if not isinstance(data, dict):
         return _bad_request("Request body must be a JSON object.")
@@ -1240,9 +1258,10 @@ def regenerate_course_api_key_route(deps: dict[str, Any], course_id: str):
     if not can_request_api_key(course, requester_id or email, is_admin):
         return jsonify({"error": "Course access is required."}), 403
 
-    owner_type = normalize_str(data.get("ownerType") or data.get("owner_type")).lower() or "person"
-    owner_id = normalize_str(data.get("ownerId") or data.get("owner_id") or data.get("groupId") or data.get("group_id"))
-
+    target = _key_target(data)
+    if not target:
+        return _bad_request("Invalid or conflicting key owner.")
+    owner_type, owner_id = target
     normalized_requester = normalize_str(requester_id or email).lower()
     can_manage_course_people = can_manage_people(course, requester_id or email, is_admin)
 
@@ -1271,13 +1290,11 @@ def regenerate_course_api_key_route(deps: dict[str, Any], course_id: str):
         owner_id = normalize_str(owner_id or normalized_requester)
 
     owner_id = normalize_str(owner_id or normalized_requester).lower()
-    admin_self_owner = False
     try:
         resolved_owner = resolve_course_key_owner(course, owner_type, owner_id)
     except ValueError as exc:
         if is_admin and owner_type == "person" and owner_id == normalized_requester:
             resolved_owner = {"owner_type": "person", "owner_id": normalized_requester}
-            admin_self_owner = True
         else:
             return _bad_request(str(exc))
     owner_type = resolved_owner["owner_type"]
@@ -1287,6 +1304,7 @@ def regenerate_course_api_key_route(deps: dict[str, Any], course_id: str):
         if group is None or group.get("is_active", True) is not True:
             return jsonify({"error": "Resume the group before generating shared keys."}), 403
 
+    owner_record = None
     if owner_type == "person":
         owner_record = _resolve_user_record(owner_id, owner_id)
         if owner_record is not None and not _is_user_active(owner_record):
@@ -1299,23 +1317,21 @@ def regenerate_course_api_key_route(deps: dict[str, Any], course_id: str):
             }), 403
 
     key_name = normalize_str(data.get("keyName") or data.get("key_name") or "key-1")[:64].strip() or "key-1"
-    slot_index_raw = data.get("slotIndex") or data.get("slot_index")
-    slot_index_provided = slot_index_raw is not None and slot_index_raw != ""
-    try:
-        slot_index = int(slot_index_raw)
-    except (TypeError, ValueError):
-        slot_index = 0
-    if slot_index < 1:
-        slot_index = 1
+    slot_index = _slot(data, 1)
+    if slot_index is None:
+        return _bad_request("slotIndex must be a positive integer.")
 
-    owner_key_limit = _get_owner_key_limit(course, owner_type, owner_id)
-    if admin_self_owner and owner_key_limit == 0:
-        configured_admin_limit = course.get("instructor_key_limit")
-        owner_key_limit = configured_admin_limit if isinstance(configured_admin_limit, int) and configured_admin_limit >= 0 else 2
+    owner_key_limit = _get_owner_key_limit(course, owner_type, owner_id, owner_record)
     if slot_index > owner_key_limit:
         return _bad_request(
             f"Key slot {slot_index} exceeds this owner's limit ({owner_key_limit})."
         )
+
+    if owner_record and owner_record.get("_id"):
+        # Never move a pending handout before its roster identity has been linked.
+        if owner_record["id"] != owner_id:
+            raise KeyConflict()
+        reconcile_person_keys(api_keys, owner_record["email"], owner_id, course_id=course["id"])
 
     owner_keys = [
         entry
@@ -1323,28 +1339,23 @@ def regenerate_course_api_key_route(deps: dict[str, Any], course_id: str):
         if normalize_str(entry.get("owner_type")).lower() == owner_type
         and normalize_str(entry.get("owner_id")).lower() == owner_id
     ]
-    target_key = next(
-        (
-            entry
-            for entry in owner_keys
-            if (
-                slot_index_provided
-                and isinstance(entry.get("slot_index"), int)
-                and entry.get("slot_index") == slot_index
-            )
-            or (
-                not slot_index_provided
-                and normalize_str(entry.get("key_name")) == key_name
-            )
-        ),
-        None,
-    )
+    matches = [entry for entry in owner_keys if key_slot(entry) == slot_index]
+    if len(matches) > 1:
+        raise KeyConflict()
+    target_key = matches[0] if matches else None
 
     is_handout_action = owner_type == "group" or (
         owner_type == "person"
         and owner_id not in {normalized_requester, normalize_str(email).lower()}
     )
     target_key_created_at = _parse_iso_datetime(target_key.get("created")) if isinstance(target_key, dict) else None
+    account_revision = (owner_record or {}).get("account_revision", 0)
+    if target_key and (target_key.get("issue_pending")
+                       or target_key.get("account_revision", 0) != account_revision
+                       or target_key.get("owner_revision", 0) != owner_revision(course, owner_type, owner_id)):
+        target_key_created_at = None
+    if target_key_created_at and not target_key_created_at.tzinfo:
+        target_key_created_at = target_key_created_at.replace(tzinfo=timezone.utc)
     if target_key_created_at is not None and datetime.now(timezone.utc) - target_key_created_at < API_KEY_REGENERATION_COOLDOWN:
         remaining = API_KEY_REGENERATION_COOLDOWN - (datetime.now(timezone.utc) - target_key_created_at)
         minutes = max(1, int(remaining.total_seconds() // 60) + (1 if remaining.total_seconds() % 60 else 0))
@@ -1358,41 +1369,32 @@ def regenerate_course_api_key_route(deps: dict[str, Any], course_id: str):
         "group_created_by": normalized_requester if is_handout_action else None,
     }
 
-    try:
-        key_doc = regenerate_course_api_key(
-            course,
-            api_keys,
-            requester_id or email,
-            ownership,
-        )
-    except ValueError as exc:
-        return _bad_request("Unable to generate API key.")
-
-    deps["record_audit_event"](
-        deps,
-        "generate-key",
-        course=course,
-        target_type=owner_type,
-        target_id=owner_id,
-        metadata={
-            "owner_type": owner_type,
-            "owner_id": owner_id,
-            "key_name": key_name,
-            "slot_index": slot_index,
-        },
+    event = build_audit_event(deps, "generate-key", course=course, target_type=owner_type,
+                              target_id=owner_id, metadata=ownership)
+    # Refuse a full audit backlog before replacing the old credential.
+    audit_patch = {}
+    stage_course_audit(target_key or {}, audit_patch, [event])
+    key_doc = regenerate_course_api_key(
+        course, api_keys, requester_id or email, ownership, expected=target_key,
+        account_revision=account_revision, issue_pending=True,
     )
+    stored = api_keys.find_one({"key_id": key_doc["key_id"]})
+    if not stored or stored.get("hash") != hash_api_key(key_doc["api_key"]):
+        raise KeyConflict()
+    # A crash or a policy change before finalization leaves only a denied,
+    # immediately replaceable hash. Never restore the previous credential.
+    current_course = get_course_record(courses, course_id)
+    if (not current_course or not key_is_active(dict(stored, issue_pending=False),
+                                               users=deps["users"], course=current_course)
+            or not can_request_api_key(current_course, requester_id or email, is_admin)
+            or (is_handout_action and not can_manage_people(current_course, requester_id or email, is_admin))):
+        raise KeyConflict()
 
-    if owner_type == "group":
-        current_course = get_course_record(courses, course_id)
-        current_group = next((g for g in (current_course or {}).get("groups", []) if g.get("id") == owner_id), None)
-        if (not current_course or not _course_is_active(current_course) or current_group is None
-                or current_group.get("is_active", True) is not True
-                or slot_index > _get_owner_key_limit(current_course, owner_type, owner_id)
-                or not can_manage_people(current_course, requester_id or email, is_admin)):
-            # Never hand back a credential using only the stale policy and
-            # permissions snapshot from before generation.
-            return jsonify({"error": "The group changed while generating a key. Refresh groups and check its settings before retrying."}), 409
-
+    # A concurrent delivery may have drained the previous batch meanwhile.
+    if stored.get(PENDING_COURSE_AUDIT) != (target_key or {}).get(PENDING_COURSE_AUDIT):
+        raise KeyConflict()
+    save_key(api_keys, stored, dict(audit_patch, issue_pending=False))
+    flush_audit(deps, api_keys, stored["_id"])
     return jsonify(_serialize_value(key_doc))
 
 
@@ -1402,11 +1404,8 @@ def delete_course_api_key_route(deps: dict[str, Any], course_id: str):
     get_course_record = deps["get_course_record"]
     courses = deps["courses"]
     api_keys = deps["api_keys"]
-    can_manage_api_keys = deps["can_manage_api_keys"]
     can_manage_people = deps["can_manage_people"]
-    delete_course_api_keys = deps["delete_course_api_keys"]
     _bad_request = deps["_bad_request"]
-    _serialize_value = deps["_serialize_value"]
     _serialize_api_key_summary = deps["_serialize_api_key_summary"]
     normalize_str = deps["normalize_str"]
 
@@ -1429,106 +1428,51 @@ def delete_course_api_key_route(deps: dict[str, Any], course_id: str):
     if not isinstance(data, dict):
         return _bad_request("Request body must be a JSON object.")
 
-    owner_type = normalize_str(data.get("ownerType") or data.get("owner_type")).lower() or "person"
-    owner_id = normalize_str(data.get("ownerId") or data.get("owner_id") or data.get("groupId") or data.get("group_id")).lower()
-    key_name = normalize_str(data.get("keyName") or data.get("key_name") or "key-1")[:64].strip() or "key-1"
-    slot_index_raw = data.get("slotIndex") or data.get("slot_index")
-    slot_index_provided = slot_index_raw is not None and slot_index_raw != ""
-    try:
-        slot_index = int(slot_index_raw)
-    except (TypeError, ValueError):
-        slot_index = 0
+    target = _key_target(data, explicit=True)
+    slot = _slot(data)
+    if not target or not slot:
+        return _bad_request("Provide one owner type, owner ID and positive slotIndex.")
+    owner_type, owner_id = target
+    requester = _resolve_requester_user_id(email) or email
+    if not can_manage_people(course, requester, is_admin):
+        if owner_type != "person" or owner_id not in {requester.lower(), email.lower()}:
+            return jsonify({"error": "You may only delete your own keys."}), 403
+    if not is_integer(course.get("id")):
+        return _bad_request("Numeric course ID required.")
+    query = {"course_id": course["id"]}
+    existing = api_keys.find_one(dict(query, owner_type=owner_type, owner_id=owner_id, slot_index=slot))
+    if not existing or existing.get("deleted_at"):
+        return jsonify({"error": "API key not found"}), 404
+    event = build_audit_event(deps, "delete-key", course=course, target_type=owner_type,
+        target_id=owner_id, metadata={"owner_type": owner_type, "owner_id": owner_id,
+                                    "key_name": existing.get("key_name"), "slot_index": slot})
+    changes = {"hash": "", "is_active": False, "deleted_at": datetime.now(timezone.utc).isoformat()}
+    audited_update(deps, api_keys, existing, changes, event)
+    return jsonify({"message": "API key hash removed", "deleted": 1,
+                    "key": _serialize_api_key_summary({**existing, **changes})})
 
-    if owner_type in {"person", "group"} and owner_id:
-        requester_id = _resolve_requester_user_id(email)
 
-        if not is_admin and not can_manage_people(course, requester_id or email, is_admin):
-            if owner_type == "person":
-                normalized_requester = normalize_str(requester_id or email).lower()
-                if owner_id != normalized_requester and owner_id != normalize_str(email).lower():
-                    return jsonify({"error": "You may only delete your own keys."}), 403
-            elif owner_type == "group":
-                return jsonify({"error": "Instructor, teaching assistant, or admin access is required for group keys."}), 403
-
-        course_numeric_id = course.get("id") if isinstance(course.get("id"), int) else None
-        lookup_filter: dict[str, Any] = {
-            "owner_type": owner_type,
-            "owner_id": owner_id,
-        }
-        if slot_index_provided:
-            lookup_filter["slot_index"] = slot_index
-        else:
-            lookup_filter["key_name"] = key_name
-        if course_numeric_id is not None:
-            lookup_filter["course_id"] = course_numeric_id
-        else:
-            lookup_filter["c_id"] = normalize_str(course.get("code"))
-
-        existing_key = api_keys.find_one(lookup_filter)
-        if existing_key is None and not slot_index_provided:
-            fallback_lookup = dict(lookup_filter)
-            fallback_lookup.pop("slot_index", None)
-            fallback_lookup["key_name"] = key_name
-            existing_key = api_keys.find_one(fallback_lookup)
-        if existing_key is None:
-            return jsonify({"error": "API key not found"}), 404
-
-        if not is_admin and not can_manage_people(course, requester_id or email, is_admin):
-            existing_owner_type = normalize_str(existing_key.get("owner_type")).lower() or "person"
-            existing_owner_id = normalize_str(existing_key.get("owner_id")).lower()
-            if existing_owner_type == "person":
-                normalized_requester = normalize_str(requester_id or email).lower()
-                if existing_owner_id != normalized_requester and existing_owner_id != normalize_str(email).lower():
-                    return jsonify({"error": "You may only delete your own keys."}), 403
-            elif existing_owner_type == "group":
-                return jsonify({"error": "Instructor, teaching assistant, or admin access is required for group keys."}), 403
-
-        updated_key = dict(existing_key)
-        updated_key["hash"] = ""
-        updated_key["is_active"] = False
-        updated_key["deleted_at"] = datetime.now(timezone.utc).isoformat()
-        api_keys.replace_one({"_id": existing_key.get("_id")}, updated_key)
-
-        deps["record_audit_event"](
-            deps,
-            "delete-key",
-            course=course,
-            target_type=owner_type,
-            target_id=owner_id,
-            metadata={
-                "owner_type": owner_type,
-                "owner_id": owner_id,
-                "key_name": key_name,
-                "slot_index": slot_index if slot_index > 0 else existing_key.get("slot_index"),
-            },
-        )
-        return jsonify(
-            _serialize_value(
-                {
-                    "message": "API key hash removed",
-                    "deleted": 1,
-                    "key": _serialize_api_key_summary(updated_key),
-                }
-            )
-        )
-
-    if not can_manage_api_keys(is_admin):
+def delete_all_course_keys(deps, course_id):
+    if not deps["require_admin"]()[0]:
         return jsonify({"error": "Admin access is required."}), 403
-
-    try:
-        deleted_count = delete_course_api_keys(course, api_keys)
-    except ValueError as exc:
-        return _bad_request("Unable to delete API keys.")
-
-    deps["record_audit_event"](
-        deps,
-        "course-api-keys-deleted",
-        course=course,
-        target_type="course",
-        target_id=course.get("id"),
-        changes={"deleted": deleted_count},
-    )
-    return jsonify({"message": "API keys deleted", "deleted": deleted_count})
+    if request.get_json(silent=True) != {"confirm": "DELETE ALL KEYS"}:
+        return deps["_bad_request"]("Explicit bulk deletion confirmation required.")
+    course = deps["get_course_record"](deps["courses"], course_id)
+    if not course:
+        return jsonify({"error": "Course not found"}), 404
+    if not _course_is_active(course):
+        return _reject_if_course_closed(course)
+    count = 0
+    for key in deps["_iter_course_api_keys"](course):
+        if key.get("deleted_at"):
+            continue
+        event = build_audit_event(deps, "course-api-keys-deleted", course=course,
+            target_type="course", target_id=course["id"], changes={"key_id": key.get("key_id")})
+        audited_update(deps, deps["api_keys"], key, {
+            "hash": "", "is_active": False, "deleted_at": datetime.now(timezone.utc).isoformat(),
+        }, event)
+        count += 1
+    return jsonify({"message": "API keys deleted", "deleted": count})
 
 
 def update_course_api_key_status_route(deps: dict[str, Any], course_id: str):
@@ -1564,26 +1508,29 @@ def update_course_api_key_status_route(deps: dict[str, Any], course_id: str):
     if not isinstance(data, dict):
         return _bad_request("Request body must be a JSON object.")
 
-    owner_type = normalize_str(data.get("ownerType") or data.get("owner_type")).lower() or "person"
-    owner_id = normalize_str(data.get("ownerId") or data.get("owner_id") or data.get("groupId") or data.get("group_id")).lower()
+    target = _key_target(data)
+    if not target or not target[1]:
+        return _bad_request("Invalid or conflicting key owner.")
+    owner_type, owner_id = target
     key_name = normalize_str(data.get("keyName") or data.get("key_name") or "key-1")[:64].strip() or "key-1"
-    slot_index_raw = data.get("slotIndex") or data.get("slot_index")
-    try:
-        slot_index = int(slot_index_raw)
-    except (TypeError, ValueError):
-        slot_index = 0
-    if slot_index < 1:
-        slot_index = 1
+    slot_index = _slot(data)
+    if not slot_index:
+        return _bad_request("slotIndex must be a positive integer.")
 
     raw_is_active = data.get("isActive") if "isActive" in data else data.get("is_active")
-    if not isinstance(raw_is_active, bool):
+    if not isinstance(raw_is_active, bool) or data.get("is_active", raw_is_active) is not raw_is_active:
         return _bad_request("isActive must be a boolean.")
+    account = None
     if raw_is_active:
+        if owner_type == "person":
+            account = deps["_resolve_user_record"](owner_id, owner_id)
+            if account and not deps["_is_user_active"](account):
+                return jsonify({"error": "Cannot enable a key for an inactive account."}), 403
         if owner_type == "group":
             group = next((g for g in course.get("groups", []) if g.get("id") == owner_id), None)
             if group is None or group.get("is_active", True) is not True:
                 return jsonify({"error": "Resume the group before enabling shared keys."}), 403
-        owner_limit = deps["_get_owner_key_limit"](course, owner_type, owner_id)
+        owner_limit = deps["_get_owner_key_limit"](course, owner_type, owner_id, account)
         if slot_index > owner_limit:
             return _bad_request(
                 f"Key slot {slot_index} exceeds this owner's limit ({owner_limit})."
@@ -1598,24 +1545,17 @@ def update_course_api_key_status_route(deps: dict[str, Any], course_id: str):
             key_name,
             slot_index,
             bool(raw_is_active),
+            account_revision=(account or {}).get("account_revision", 0),
+            event=build_audit_event(deps, "course-api-key-status-updated", course=course,
+                target_type=owner_type, target_id=owner_id,
+                changes={"slot_index": slot_index, "is_active": raw_is_active}),
         )
     except ValueError as exc:
         if str(exc) == "API key not found.":
             return jsonify({"error": "API key not found."}), 404
         return _bad_request("Unable to update API key status.")
 
-    deps["record_audit_event"](
-        deps,
-        "course-api-key-status-updated",
-        course=course,
-        target_type=owner_type,
-        target_id=owner_id,
-        changes={
-            "key_name": key_name,
-            "slot_index": slot_index,
-            "is_active": bool(raw_is_active),
-        },
-    )
+    flush_audit(deps, api_keys, updated_key["_id"])
     return jsonify({"message": "API key status updated successfully."})
 
 
@@ -1645,6 +1585,9 @@ def get_course_api_history(deps: dict[str, Any], course_id: str):
         return jsonify({"error": "Not found"}), 404
 
     flush_course_audit(deps, course["_id"])
+    for row in deps["_iter_course_api_keys"](course):
+        if row.get(PENDING_COURSE_AUDIT):
+            flush_audit(deps, deps["api_keys"], row["_id"])
     course_numeric_id = course.get("id") if isinstance(course.get("id"), int) else None
     if course_numeric_id is not None:
         query = {"course_id": course_numeric_id}

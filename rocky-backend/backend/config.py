@@ -113,8 +113,9 @@ def _resolve_mongita_path(value: str) -> str:
     return str(configured_path.resolve())
 
 
-def get_settings() -> Settings:
-    _load_env_files()
+def get_settings(*, load_files=True) -> Settings:
+    if load_files:
+        _load_env_files()
 
     app_env = _env_choice("ROCKY_APP_ENV", "development", VALID_APP_ENVS)
     default_db_backend = "mongodb" if app_env == "production" else "mongita"

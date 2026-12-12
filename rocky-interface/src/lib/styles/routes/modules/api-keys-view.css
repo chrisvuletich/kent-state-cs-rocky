@@ -5,9 +5,9 @@
 	flex-wrap: wrap;
 	margin-bottom: 14px;
 	padding: 10px 12px;
-	background: #eef5ff;
-	border: 1px solid #b9d4fb;
-	border-radius: 8px;
+	background: var(--rk-brand-tint);
+	border: 1px solid var(--rk-border-control);
+	border-radius: var(--rk-radius-control);
 }
 .api-key-sort {
 	padding: 0;
@@ -18,35 +18,46 @@
 	font-weight: inherit;
 	cursor: pointer;
 }
-.api-key-active {
-	background: #f0f9f3;
+/* Wide enough that names and dates are not squeezed; the container scrolls instead. */
+.api-keys-table {
+	min-width: 860px;
 }
+.api-keys-table td:nth-child(2),
+.api-keys-table td:nth-child(6) {
+	white-space: nowrap;
+}
+.api-keys-table td:nth-child(5) {
+	min-width: 150px;
+}
+.api-keys-table th,
+.api-keys-table td {
+	padding-inline: var(--space-md);
+}
+.table-role-cell {
+	text-transform: capitalize;
+}
+/* Only keys that are switched off are tinted, so they stand out in a long list. */
 .api-key-inactive {
-	background: #fff4f4;
-}
-.api-key-active:hover {
-	background: #e7f5eb;
-}
-.api-key-inactive:hover {
-	background: #fdeaea;
+	background: var(--rk-sunken);
+	color: var(--rk-text-muted);
 }
 .api-key-selected {
-	box-shadow: inset 3px 0 0 #3568a8;
+	box-shadow: inset 3px 0 0 var(--rk-brand);
 }
 .api-key-status {
 	display: inline-block;
-	border-radius: 999px;
+	border-radius: var(--rk-radius-pill);
 	padding: 3px 9px;
 	font-size: 0.82rem;
 	font-weight: 600;
 }
 .api-key-status-active {
-	background: #e8f7ed;
-	color: #18743b;
+	background: var(--rk-success-bg);
+	color: var(--rk-success);
 }
 .api-key-status-inactive {
-	background: #fff0f0;
-	color: #b42318;
+	background: var(--rk-danger-bg);
+	color: var(--rk-danger);
 }
 
 @media (max-width: 768px) {

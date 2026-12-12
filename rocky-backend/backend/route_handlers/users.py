@@ -1,9 +1,110 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from uuid import uuid4
 
+from bson import ObjectId
 from flask import jsonify, request
+from mongita.errors import DuplicateKeyError as LocalDuplicate
+from pymongo.errors import DuplicateKeyError
+from backend.course_actions import key_guard
+from backend.route_handlers.audit import (
+    AuditConflict, audited_update, build_audit_event, flush_audit, stage_course_audit,
+)
+
+
+def insert_account(deps, collection, row, action, target_type):
+    if collection.find_one({"email": row["email"]}):
+        raise AuditConflict()
+    oid = ObjectId()
+    row.update(_id=oid, id=str(oid))
+    event = build_audit_event(deps, action, target_type=target_type, target_id=row["id"],
+                              changes={k: row[k] for k in ("email", "role", "is_active")})
+    stage_course_audit({}, row, [event])
+    try:
+        collection.insert_one(row)
+    except DuplicateKeyError as error:
+        raise AuditConflict() from error
+    flush_audit(deps, collection, oid)
+    return row
+
+
+@contextmanager
+def edit_lock(deps, name):
+    """Short, cross-worker lock. A competing write returns a retryable conflict."""
+    locks = deps["users"].database["maintenance_locks"]
+    token = ObjectId()
+    try:
+        locks.insert_one({"_id": name, "token": token,
+                          "expires_at": datetime.now(timezone.utc) + timedelta(minutes=10)})
+    except (DuplicateKeyError, LocalDuplicate) as error:
+        raise AuditConflict() from error
+    try:
+        yield
+    finally:
+        locks.delete_many({"_id": name, "token": token})
+
+
+@contextmanager
+def account_edit(deps):
+    """Serialize admin status changes so two admins cannot disable each other."""
+    with edit_lock(deps, "account_edit"):
+        actor = deps["users"].find_one({"email": deps["require_requester_identity"]()[0]})
+        if not actor or not actor.get("is_active", True) or deps["_user_role"](actor) != "admin":
+            raise AuditConflict()
+        yield actor["email"]
+
+
+def apply_account_change(deps, email, changes, action, target_type, target_id):
+    with account_edit(deps) as actor, edit_lock(deps, "identity:" + email):
+        # A different registered, active admin must remain after every demotion.
+        if email == actor and (changes.get("is_active") is False or changes.get("is_admin") is False):
+            raise AuditConflict()
+        write_locked_account_change(deps, email, changes, action, target_type, target_id)
+
+
+def write_locked_account_change(deps, email, changes, action, target_type, target_id):
+    """Caller holds the admin and identity locks. Registered accounts are authoritative."""
+    user = deps["users"].find_one({"email": email})
+    entry = deps["whitelist_users"].find_one({"email": email})
+    if entry and entry.get("removed_at"):
+        entry = None
+    if target_type == "whitelist-user" and (not entry or entry.get("id") != target_id):
+        raise AuditConflict()
+    before = user or entry
+    if not before:
+        raise AuditConflict()
+    event = build_audit_event(deps, action, target_type=target_type, target_id=target_id,
+        changes={k: {"before": before.get(k), "after": v} for k, v in changes.items()})
+    removing = action == "whitelist-removed"
+    if removing:
+        changes = dict(changes, removed_at=datetime.now(timezone.utc).isoformat())
+    if user:
+        patch = dict(changes)
+        if removing:
+            removed_at = patch.pop("removed_at")
+            patch["whitelist_removed_at"] = removed_at if user.get("is_active", True) else None
+        elif "is_active" in changes:
+            patch["whitelist_removed_at"] = None
+        if changes.get("is_active") is False:
+            # This write, not the later sweep of key flags, invalidates personal keys.
+            patch["account_revision"] = uuid4().hex
+        audited_update(deps, deps["users"], user, patch, event)
+        if entry:
+            deps["whitelist_users"].update_one({"_id": entry["_id"]}, {"$set": changes})
+            if removing:
+                flush_audit(deps, deps["whitelist_users"], entry["_id"])
+    else:
+        audited_update(deps, deps["whitelist_users"], entry, changes, event)
+    if "is_active" in changes:
+        try:
+            set_user_api_keys_active_state(deps["api_keys"], before, changes["is_active"])
+        except Exception as error:
+            if not user:
+                raise
+            deps["logger"].warning("account.key_sync_pending error_type=%s", type(error).__name__)
 
 
 def set_user_api_keys_active_state(api_keys, user_record: dict[str, Any], is_active: bool) -> int:
@@ -16,7 +117,7 @@ def set_user_api_keys_active_state(api_keys, user_record: dict[str, Any], is_act
         return 0
 
     updated_count = 0
-    for key in api_keys.find():
+    for key in api_keys.find({"owner_id": {"$in": sorted(identifiers)}}):
         if not isinstance(key, dict):
             continue
         if str(key.get("owner_type") or "person").strip().lower() != "person":
@@ -40,8 +141,9 @@ def set_user_api_keys_active_state(api_keys, user_record: dict[str, Any], is_act
                 continue
             updated["is_active"] = True
             updated.pop("disabled_reason", None)
-        api_keys.replace_one({"_id": key.get("_id")}, updated)
-        updated_count += 1
+        updated_count += api_keys.update_one(key_guard(key), {"$set": {
+            "is_active": updated["is_active"], "disabled_reason": updated.get("disabled_reason"),
+        }}).modified_count
     return updated_count
 
 
@@ -62,18 +164,8 @@ def create_user(deps: dict[str, Any]):
 
     cleaned["created_at"] = datetime.now(timezone.utc).isoformat()
     cleaned["settings"] = _default_user_settings()
-    cleaned["is_active"] = True
-    cleaned.pop("id", None)
-    inserted_id = users.insert_one(cleaned).inserted_id
-    users.update_one({"_id": inserted_id}, {"$set": {"id": str(inserted_id)}})
-    saved = users.find_one({"_id": inserted_id}) or cleaned
-    deps["record_audit_event"](
-        deps,
-        "user-created",
-        target_type="user",
-        target_id=saved.get("id") or inserted_id,
-        changes={"role": saved.get("role"), "is_active": saved.get("is_active")},
-    )
+    with account_edit(deps), edit_lock(deps, "identity:" + cleaned["email"]):
+        insert_account(deps, users, cleaned, "user-created", "user")
     return jsonify({"message": "User created"})
 
 
@@ -95,10 +187,6 @@ def bulk_update_users(deps: dict[str, Any]):
     require_admin = deps["require_admin"]
     require_requester_identity = deps["require_requester_identity"]
     _resolve_user_record = deps["_resolve_user_record"]
-    users = deps["users"]
-    whitelist_users = deps["whitelist_users"]
-    api_keys = deps["api_keys"]
-    set_user_api_keys_active_state = deps["set_user_api_keys_active_state"]
     _bad_request = deps["_bad_request"]
 
     ok, err = require_admin()
@@ -134,22 +222,9 @@ def bulk_update_users(deps: dict[str, Any]):
     for user in resolved_users:
         resolved_id = user["id"]
         resolved_email = str(user.get("email") or "").strip().lower()
-        users.update_one({"id": resolved_id}, {"$set": {"is_active": is_active}})
-        whitelist_users.update_one({"id": resolved_id}, {"$set": {"is_active": is_active}})
-        if resolved_email:
-            users.update_one({"email": resolved_email}, {"$set": {"is_active": is_active}})
-            whitelist_users.update_one({"email": resolved_email}, {"$set": {"is_active": is_active}})
-        linked_user = users.find_one({"email": resolved_email}) if resolved_email else None
-        set_user_api_keys_active_state(api_keys, linked_user or user, is_active)
+        apply_account_change(deps, resolved_email, {"is_active": is_active},
+                             "user-bulk-status-updated", "user", resolved_id)
         updated.append(resolved_id)
-
-    deps["record_audit_event"](
-        deps,
-        "user-bulk-status-updated",
-        target_type="users",
-        target_id=",".join(updated),
-        changes={"is_active": is_active, "updated_ids": updated, "missing_ids": missing},
-    )
 
     return jsonify({"updated_ids": updated, "missing_ids": missing, "is_active": is_active})
 
@@ -173,10 +248,6 @@ def update_user(deps: dict[str, Any], user_id: str):
     require_admin = deps["require_admin"]
     require_requester_identity = deps["require_requester_identity"]
     _resolve_user_record = deps["_resolve_user_record"]
-    users = deps["users"]
-    whitelist_users = deps["whitelist_users"]
-    api_keys = deps["api_keys"]
-    set_user_api_keys_active_state = deps["set_user_api_keys_active_state"]
     _bad_request = deps["_bad_request"]
 
     ok, err = require_admin()
@@ -199,9 +270,11 @@ def update_user(deps: dict[str, Any], user_id: str):
         return _bad_request("Only is_active, is_admin, and role may be updated through this endpoint.")
     if any(not isinstance(data.get(key), bool) for key in {"is_active", "is_admin"} & set(data)):
         return _bad_request("is_active and is_admin must be booleans.")
-    if "role" in data and data["role"] not in {"student", "instructor", "admin"}:
+    if "role" in data and data["role"] not in ("student", "instructor", "admin"):
         return _bad_request("role must be one of: student, instructor, admin.")
 
+    if "role" in data and "is_admin" in data and (data["role"] == "admin") != data["is_admin"]:
+        return _bad_request("Conflicting role and is_admin.")
     is_requester = str(user.get("email") or "").strip().lower() == requester_email
     removes_admin_access = (
         data.get("is_active") is False
@@ -217,26 +290,7 @@ def update_user(deps: dict[str, Any], user_id: str):
         changes["is_admin"] = data["role"] == "admin"
     elif "is_admin" in data:
         changes["role"] = "admin" if data["is_admin"] else "student"
-    users.update_one({"id": user["id"]}, {"$set": changes})
-    whitelist_users.update_one({"id": user["id"]}, {"$set": changes})
-    user_email = str(user.get("email") or "").strip().lower()
-    if user_email:
-        users.update_one({"email": user_email}, {"$set": changes})
-        whitelist_users.update_one({"email": user_email}, {"$set": changes})
-    if "is_active" in changes:
-        linked_user = users.find_one({"email": user_email}) if user_email else None
-        set_user_api_keys_active_state(api_keys, linked_user or user, bool(changes["is_active"]))
-    deps["record_audit_event"](
-        deps,
-        "user-updated",
-        target_type="user",
-        target_id=user.get("id"),
-        changes={
-            key: {"before": user.get(key), "after": value}
-            for key, value in changes.items()
-            if user.get(key) != value
-        },
-    )
+    apply_account_change(deps, user["email"], changes, "user-updated", "user", user["id"])
     return jsonify({"message": "User updated"})
 
 

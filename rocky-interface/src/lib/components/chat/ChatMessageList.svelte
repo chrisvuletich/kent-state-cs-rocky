@@ -26,12 +26,6 @@
 		container.scrollTo({ top: container.scrollHeight, behavior });
 		showJumpToLatest = false;
 	}
-
-	export function scrollToTop() {
-		if (!container) return;
-		container.scrollTo({ top: 0, behavior: 'auto' });
-		showJumpToLatest = false;
-	}
 </script>
 
 <div class="chat-message-scroll" bind:this={container} onscroll={updateScrollState}>

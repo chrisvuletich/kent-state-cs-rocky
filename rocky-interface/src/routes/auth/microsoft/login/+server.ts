@@ -6,12 +6,6 @@ import { verifyMicrosoftIdToken } from '$lib/server/microsoftAuth';
 import { createSessionToken } from '$lib/server/sessionAuth';
 
 const FRAME_COOKIE_NAME = 'rocky_current_frame';
-const FRAME_COOKIE_OPTIONS = {
-	path: '/',
-	maxAge: 60 * 60,
-	sameSite: 'lax' as const
-};
-
 type MicrosoftLoginRequest = {
 	idToken?: string;
 };
@@ -81,6 +75,7 @@ export const POST: RequestHandler = async ({ request, cookies }) => {
 	}
 
 	cookies.set(SESSION_COOKIE_NAME, createSessionToken(userEmail), SESSION_COOKIE_OPTIONS);
-	cookies.set(FRAME_COOKIE_NAME, 'dashboard', FRAME_COOKIE_OPTIONS);
+	// Forget the last page so the server picks this role's starting page (see hooks.server.ts).
+	cookies.delete(FRAME_COOKIE_NAME, { path: '/' });
 	return json(payload);
 };

@@ -8,6 +8,7 @@ import hmac
 import json
 import math
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -17,6 +18,7 @@ from threading import Lock
 from concurrent.futures import Future
 
 from flask import Flask, g, request, jsonify, Response
+from werkzeug.exceptions import BadRequest, HTTPException
 import requests
 import logging
 from mongita import MongitaClientDisk
@@ -79,6 +81,7 @@ load_dotenv(SERVICE_ROOT / ".env.local", override=True)
 
 VALID_APP_ENVS = {"development", "testing", "production", "test"}
 VALID_DB_BACKENDS = {"mongita", "mongodb"}
+TEXT_BLOCK_TYPES = ("input_text", "output_text", "text")  # Also checked before validation.
 PLACEHOLDER_PREFIXES = ("replace-with", "change-me", "changeme")
 
 
@@ -437,7 +440,7 @@ def ensure_chat_indexes():
     )
     create_index_safely(
         messages_col,
-        [("conversation_id", 1), ("user_id", 1), ("created_at", 1)],
+        [("conversation_id", 1), ("user_id", 1), ("created_at", 1), ("_id", 1)],
     )
     create_index_safely(
         responses_col,
@@ -1389,79 +1392,112 @@ def ready():
     }), 200 if ready_now else 503
 
 
-@app.route("/v1/models", methods=["GET"])
-def list_models():
-    interaction = begin_telemetry_interaction()
-    key_doc = get_key_doc(extract_bearer_api_key())
-    if not key_doc:
-        return terminal_telemetry_json(
-            interaction,
-            api_error(
-                "Invalid API key",
-                error_type="authentication_error",
-                code="invalid_api_key",
-            ),
-            401,
-            "rejected",
-            error_stage="authentication",
-            error_type="invalid_api_key",
+def request_key(interaction=None):
+    """Keep a failed lookup distinct from a successful lookup with no match."""
+    try:
+        return get_key_doc(extract_bearer_api_key()), None
+    except Exception as error:
+        app.logger.warning(
+            "auth.lookup_failed request_id=%s error_type=%s",
+            (interaction or {}).get("request_id"), type(error).__name__,
+        )
+        message = "API key verification is temporarily unavailable."
+        if interaction is None:  # Private conversation routes use a flat error.
+            return None, (jsonify({"error": message}), 503)
+        return None, terminal_telemetry_json(
+            interaction, api_error(message, error_type="server_error", code="authentication_unavailable"),
+            503, "failed", error_stage="authentication", error_type="authentication_unavailable",
         )
 
-    if is_service_key_doc(key_doc) and not is_trusted_web_request(key_doc):
-        return terminal_telemetry_json(
-            interaction,
-            api_error(
-                "Internal proxy authentication failed.",
-                error_type="authentication_error",
-                code="invalid_proxy_authentication",
-            ),
-            401,
-            "rejected",
-            error_stage="authentication",
-            error_type="invalid_proxy_authentication",
+
+def authorize_public_request(interaction, *, oversized=False):
+    """Attribute and charge a valid request once, even for malformed bodies."""
+    key_doc, failure = request_key(interaction)
+    if failure is not None:
+        return None, failure
+
+    invalid_proxy = (
+        is_trusted_web_key_doc(key_doc)
+        and forwarded_identity_headers_present()
+        and not has_valid_internal_proxy_secret()
+    ) or (is_service_key_doc(key_doc) and not is_trusted_web_request(key_doc))
+    if not key_doc or invalid_proxy:
+        if oversized:
+            # No trusted identity to charge. Preserve the body-size error.
+            return None, None
+        code = "invalid_proxy_authentication" if invalid_proxy else "invalid_api_key"
+        message = "Internal proxy authentication failed." if invalid_proxy else "Invalid API key"
+        return None, terminal_telemetry_json(
+            interaction, api_error(message, error_type="authentication_error", code=code),
+            401, "rejected", error_stage="authentication", error_type=code,
         )
 
     key_doc = rate_limit_key_doc(key_doc)
     if not key_doc:
-        return terminal_telemetry_json(
+        return None, terminal_telemetry_json(
             interaction,
-            api_error(
-                "Rate-limit identity is temporarily unavailable.",
-                error_type="server_error",
-                code="rate_limit_identity_unavailable",
-            ),
-            503,
-            "failed",
-            error_stage="rate_limit",
-            error_type="rate_limit_identity_unavailable",
+            api_error("Rate-limit identity is temporarily unavailable.",
+                      error_type="server_error", code="rate_limit_identity_unavailable"),
+            503, "failed", error_stage="rate_limit", error_type="rate_limit_identity_unavailable",
         )
 
-    identity_logged = enrich_telemetry_interaction(
-        interaction,
-        telemetry_identity_record(key_doc),
-    )
+    identity_logged = enrich_telemetry_interaction(interaction, telemetry_identity_record(key_doc))
     if REQUIRE_REQUEST_LOGGING and not identity_logged:
-        return terminal_telemetry_json(
+        return None, terminal_telemetry_json(
             interaction,
-            api_error(
-                "Request logging is unavailable.",
-                error_type="server_error",
-                code="request_logging_unavailable",
-            ),
-            503,
-            "failed",
-            error_stage="telemetry",
-            error_type="identity_persistence_failed",
+            api_error("Request logging is unavailable.",
+                      error_type="server_error", code="request_logging_unavailable"),
+            503, "failed", error_stage="telemetry", error_type="identity_persistence_failed",
         )
 
-    rate_limit_response = enforce_public_rate_limit(
-        interaction,
-        key_doc,
-        operation="models.list",
-        limit=MODELS_RATE_LIMIT_PER_MINUTE,
-    )
-    if rate_limit_response is not None:
-        return rate_limit_response
+    operation = telemetry_operation()
+    limit = (MODELS_RATE_LIMIT_PER_MINUTE if operation == "models.list"
+             else RESPONSES_RATE_LIMIT_PER_MINUTE)
+    return key_doc, enforce_public_rate_limit(interaction, key_doc, operation=operation, limit=limit)
+
+
+def public_endpoint(view):
+    """Own one interaction until the route returns JSON or hands off to SSE."""
+    @wraps(view)
+    def wrapped():
+        interaction = begin_telemetry_interaction()
+        if REQUIRE_REQUEST_LOGGING and not interaction.get("persisted"):
+            return telemetry_json(
+                api_error("Request logging is unavailable.",
+                          error_type="server_error", code="request_logging_unavailable"),
+                503, interaction,
+            )
+        try:
+            return view(interaction)
+        except BadRequest:
+            return terminal_telemetry_json(
+                interaction, api_error("Could not read request body.", code="invalid_request"),
+                400, "rejected", error_stage="body", error_type="invalid_request",
+            )
+        except HTTPException:
+            raise  # In particular, preserve the dedicated 413 handler.
+        except Exception as error:
+            # Don't let unexpected pre-stream failures strand a received record.
+            app.logger.error(
+                "api.request_failed request_id=%s error_type=%s",
+                interaction.get("request_id"), type(error).__name__,
+            )
+            return terminal_telemetry_json(
+                interaction, api_error("Internal server error.", error_type="server_error", code="internal_error"),
+                500, "failed", error_stage="internal", error_type=type(error).__name__,
+            )
+        finally:
+            if not interaction.get("stream_owns_turn"):
+                release_web_turn(interaction)
+    return wrapped
+
+
+@app.route("/v1/models", methods=["GET"])
+@public_endpoint
+def list_models(interaction):
+    _, failure = authorize_public_request(interaction)
+    if failure is not None:
+        return failure
 
     # Don't tell clients overrides work if only Rocky has been upgraded.
     if supported_efforts(INFERENCE_MODEL) and not discovery_bridge_ready():
@@ -1495,66 +1531,10 @@ def request_too_large(_error):
     if not isinstance(interaction, dict):
         interaction = begin_telemetry_interaction()
 
-    # RequestEntityTooLarge interrupts body access before the normal route can
-    # attribute and rate-limit the request. Recover a valid personal/trusted
-    # credential from the header without ever recording the credential itself.
-    key_doc = (
-        get_key_doc(extract_bearer_api_key())
-        if request.path == "/v1/responses"
-        else None
-    )
-    trusted_key = bool(
-        key_doc
-        and not (
-            is_trusted_web_key_doc(key_doc)
-            and forwarded_identity_headers_present()
-            and not has_valid_internal_proxy_secret()
-        )
-        and not (
-            is_service_key_doc(key_doc)
-            and not is_trusted_web_request(key_doc)
-        )
-    )
-    if trusted_key:
-        key_doc = rate_limit_key_doc(key_doc)
-        if not key_doc:
-            return terminal_telemetry_json(
-                interaction,
-                api_error(
-                    "Rate-limit identity is temporarily unavailable.",
-                    error_type="server_error",
-                    code="rate_limit_identity_unavailable",
-                ),
-                503,
-                "failed",
-                error_stage="rate_limit",
-                error_type="rate_limit_identity_unavailable",
-            )
-        identity_logged = enrich_telemetry_interaction(
-            interaction,
-            telemetry_identity_record(key_doc),
-        )
-        if REQUIRE_REQUEST_LOGGING and not identity_logged:
-            return terminal_telemetry_json(
-                interaction,
-                api_error(
-                    "Request logging is unavailable.",
-                    error_type="server_error",
-                    code="request_logging_unavailable",
-                ),
-                503,
-                "failed",
-                error_stage="telemetry",
-                error_type="identity_persistence_failed",
-            )
-        rate_limit_response = enforce_public_rate_limit(
-            interaction,
-            key_doc,
-            operation="responses.create",
-            limit=RESPONSES_RATE_LIMIT_PER_MINUTE,
-        )
-        if rate_limit_response is not None:
-            return rate_limit_response
+    if request.path == "/v1/responses":
+        _, failure = authorize_public_request(interaction, oversized=True)
+        if failure is not None:
+            return failure
 
     payload = api_error(
         "Request body is too large.",
@@ -1612,22 +1592,10 @@ def telemetry_model_fields(request_body, model_metrics, metadata=None):
 
 
 @app.route("/v1/responses", methods=["POST"])
-def rocky_api():
-    interaction = begin_telemetry_interaction()
-    if REQUIRE_REQUEST_LOGGING and not interaction.get("persisted"):
-        return telemetry_json(
-            api_error(
-                "Request logging is unavailable.",
-                error_type="server_error",
-                code="request_logging_unavailable",
-            ),
-            503,
-            interaction,
-        )
-
+@public_endpoint
+def rocky_api(interaction):
     raw_body = request.get_data(cache=True)
-    apirequest = parse_api_request()
-    request_body = apirequest.get("requestbody") if apirequest else None
+    request_body = parse_api_request()
     request_record = telemetry_request_record(request_body, raw_body=raw_body)
     request_logged = enrich_telemetry_interaction(
         interaction, {"request": request_record}
@@ -1646,100 +1614,15 @@ def rocky_api():
             error_type="request_persistence_failed",
         )
 
-    key_doc = get_key_doc(extract_bearer_api_key())
-    if not key_doc:
+    key_doc, failure = authorize_public_request(interaction)
+    if failure is not None:
+        return failure
+
+    if request_body is None:
         return terminal_telemetry_json(
             interaction,
             api_error(
-                "Invalid API key",
-                error_type="authentication_error",
-                code="invalid_api_key",
-            ),
-            401,
-            "rejected",
-            error_stage="authentication",
-            error_type="invalid_api_key",
-        )
-
-    if (
-        is_trusted_web_key_doc(key_doc)
-        and forwarded_identity_headers_present()
-        and not has_valid_internal_proxy_secret()
-    ):
-        return terminal_telemetry_json(
-            interaction,
-            api_error(
-                "Internal proxy authentication failed.",
-                error_type="authentication_error",
-                code="invalid_proxy_authentication",
-            ),
-            401,
-            "rejected",
-            error_stage="authentication",
-            error_type="invalid_proxy_authentication",
-        )
-
-    if is_service_key_doc(key_doc) and not is_trusted_web_request(key_doc):
-        return terminal_telemetry_json(
-            interaction,
-            api_error(
-                "Internal proxy authentication failed.",
-                error_type="authentication_error",
-                code="invalid_proxy_authentication",
-            ),
-            401,
-            "rejected",
-            error_stage="authentication",
-            error_type="invalid_proxy_authentication",
-        )
-
-    key_doc = rate_limit_key_doc(key_doc)
-    if not key_doc:
-        return terminal_telemetry_json(
-            interaction,
-            api_error(
-                "Rate-limit identity is temporarily unavailable.",
-                error_type="server_error",
-                code="rate_limit_identity_unavailable",
-            ),
-            503,
-            "failed",
-            error_stage="rate_limit",
-            error_type="rate_limit_identity_unavailable",
-        )
-
-    identity_logged = enrich_telemetry_interaction(
-        interaction,
-        telemetry_identity_record(key_doc),
-    )
-    if REQUIRE_REQUEST_LOGGING and not identity_logged:
-        return terminal_telemetry_json(
-            interaction,
-            api_error(
-                "Request logging is unavailable.",
-                error_type="server_error",
-                code="request_logging_unavailable",
-            ),
-            503,
-            "failed",
-            error_stage="telemetry",
-            error_type="identity_persistence_failed",
-        )
-
-    rate_limit_response = enforce_public_rate_limit(
-        interaction,
-        key_doc,
-        operation="responses.create",
-        limit=RESPONSES_RATE_LIMIT_PER_MINUTE,
-    )
-    if rate_limit_response is not None:
-        return rate_limit_response
-
-    if not apirequest:
-        return terminal_telemetry_json(
-            interaction,
-            api_error(
-                "Request body must be valid JSON object.",
+                "Expected a JSON object with valid Unicode, finite numbers, 64-bit integers and at most 64 levels of nesting.",
                 param=None,
                 code="invalid_json",
             ),
@@ -1816,7 +1699,10 @@ def rocky_api():
         user_id = chat_user_context["user_id"]
         user_message = extract_user_message_text(request_body)
     elif previous_response_id:
-        history_messages = load_response_context(previous_response_id, owner_scope)
+        try:
+            history_messages = load_response_context(previous_response_id, owner_scope)
+        except Exception as error:
+            return context_unavailable(interaction, error)
         if history_messages is None:
             return terminal_telemetry_json(
                 interaction,
@@ -1844,6 +1730,7 @@ def rocky_api():
                 user_id=user_id,
                 conversation_id=requested_conversation_id,
                 first_message=user_message,
+                interaction=interaction,
                 user_context=chat_user_context
             )
             if conversation_id is None:
@@ -1887,6 +1774,15 @@ def rocky_api():
                 error_type="missing_message",
             )
 
+        # An earlier image may have been removed by the history budget.
+        if model_request["max_output_tokens"] > output_token_ceiling(model_request["input"]):
+            return terminal_telemetry_json(
+                interaction,
+                api_error(f"max_output_tokens must be between 1 and {MAX_OUTPUT_TOKENS}.",
+                          param="max_output_tokens", code="invalid_value"),
+                400, "rejected", error_stage="validation", error_type="invalid_request",
+            )
+
         request_record["model_input"] = telemetry_model_input_record(model_request)
         request_record["image_inputs"] = [
             image.telemetry_record()
@@ -1919,6 +1815,7 @@ def rocky_api():
                 "content": user_message,
                 "user_context": chat_user_context,
                 "status": "pending",
+                "turn_id": interaction["request_id"],
             }
             current_user_images = latest_user_image_blocks(current_messages)
             if current_user_images:
@@ -1994,7 +1891,7 @@ def rocky_api():
         if stream_requested:
             if not isinstance(response, GraniteEventStream):
                 raise RuntimeError("Streaming model request returned an invalid result.")
-            return public_streaming_response(
+            stream_response = public_streaming_response(
                 granite_stream=response,
                 request_body=request_body,
                 interaction=interaction,
@@ -2009,10 +1906,13 @@ def rocky_api():
                 chat_user_context=chat_user_context,
                 previous_response_id=previous_response_id,
             )
+            interaction["stream_owns_turn"] = True
+            return stream_response
 
         assistant_reply = response["output_text"]
         incomplete = (model_metrics or {}).get("stop_reason") == "length"
         if use_web_history:
+            renew_web_turn(interaction)
             update_message_status(
                 conversation_id,
                 user_id,
@@ -2024,6 +1924,7 @@ def rocky_api():
                     conversation_id=conversation_id,
                     user_id=user_id,
                     role="assistant",
+                    turn_id=interaction["request_id"],
                     content=assistant_reply,
                     model=response.get("model"),
                     user_context=chat_user_context,
@@ -2045,21 +1946,22 @@ def rocky_api():
             response_payload["message_stored"] = bool(user_message_id)
 
         if store_response and not use_web_history:
-            assistant_context_message = {
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": assistant_reply}],
-            }
-            save_response_context(
-                response_payload["id"],
-                owner_scope,
-                [
-                    *retained_history,
-                    *current_messages,
-                    *([assistant_context_message] if assistant_reply.strip() else []),
-                    *(item for item in response_payload["output"] if is_tool_item(item)),
-                ],
-            )
+            try:
+                store_completed_response(response_payload, owner_scope, retained_history, current_messages)
+            except Exception as error:
+                return context_unavailable(
+                    interaction, error, model_metrics=model_metrics, request_body=request_body,
+                )
             response_context_saved = True
+    except ConversationBusy:
+        if user_message_id:
+            update_message_status(conversation_id, user_id, user_message_id, "failed")
+        return terminal_telemetry_json(
+            interaction,
+            api_error("Another message is already in progress in this conversation. Try again shortly.",
+                      param="conversation_id", code="conversation_busy"),
+            409, "rejected", error_stage="conversation", error_type="conversation_busy",
+        )
     except ToolError as error:
         return terminal_telemetry_json(
             interaction, api_error(str(error), param=error.param, code="invalid_value"),
@@ -2167,8 +2069,9 @@ def export_conversation(conversation_id):
     if not isinstance(payload, dict):
         return jsonify({"error": "Bad request: expected JSON payload"}), 400
 
-    key_doc = get_key_doc(extract_bearer_api_key())
-
+    key_doc, failure = request_key()
+    if failure is not None:
+        return failure
     if not key_doc:
         return jsonify({"error": "Invalid API key"}), 401
 
@@ -2231,8 +2134,9 @@ def get_conversation(conversation_id):
     if not isinstance(payload, dict):
         return jsonify({"error": "Bad request: expected JSON payload"}), 400
 
-    key_doc = get_key_doc(extract_bearer_api_key())
-
+    key_doc, failure = request_key()
+    if failure is not None:
+        return failure
     if not key_doc:
         return jsonify({"error": "Invalid API key"}), 401
 
@@ -2270,8 +2174,9 @@ def list_conversations():
     if not isinstance(payload, dict):
         return jsonify({"error": "Bad request: expected JSON payload"}), 400
 
-    key_doc = get_key_doc(extract_bearer_api_key())
-
+    key_doc, failure = request_key()
+    if failure is not None:
+        return failure
     if not key_doc:
         return jsonify({"error": "Invalid API key"}), 401
 
@@ -2298,15 +2203,37 @@ def list_conversations():
     }), 200
 
 
-def parse_api_request():
-    payload = request.get_json(silent=True)
-    if not isinstance(payload, dict):
-        return None
+def loggable_json(value, depth=0):
+    """Reject unsupported JSON before redaction and MongoDB's first write.
 
-    return {
-        "apikey": extract_bearer_api_key(),
-        "requestbody": payload,
-    }
+    Leave room for the enclosing audit document and stored history. Malformed
+    bodies follow the existing digest-only logging and rate-limit path.
+    """
+    if depth > 64:
+        return False
+    if isinstance(value, dict):
+        return all("\x00" not in key and loggable_json(key) and loggable_json(item, depth + 1)
+                   for key, item in value.items())
+    if isinstance(value, list):
+        return all(loggable_json(item, depth + 1) for item in value)
+    if isinstance(value, str):
+        if not value.isascii():
+            value.encode("utf-8")  # Reject unpaired surrogates.
+    elif isinstance(value, int):
+        return -(2**63) <= value < 2**63
+    elif isinstance(value, float):
+        return math.isfinite(value)
+    return True
+
+
+def parse_api_request():
+    try:
+        payload = request.get_json(silent=True)
+        if isinstance(payload, dict) and loggable_json(payload):
+            return payload
+    except (RecursionError, UnicodeEncodeError):
+        pass
+    return None
 
 
 def extract_bearer_api_key():
@@ -2415,6 +2342,8 @@ def validate_public_request(request_body, validated_images=None):
                 if not isinstance(block, dict):
                     return invalid("Each content block must be an object.", block_param)
                 block_type = block.get("type")
+                if not isinstance(block_type, str):
+                    return invalid("Content type must be a string.", f"{block_param}.type", "invalid_type")
                 if block_type == "input_image":
                     if not ENABLE_IMAGE_INPUT:
                         return invalid(
@@ -2423,7 +2352,7 @@ def validate_public_request(request_body, validated_images=None):
                             "unsupported_content_type",
                         )
                     continue
-                if block_type not in {"input_text", "output_text", "text"}:
+                if block_type not in TEXT_BLOCK_TYPES:
                     return invalid(
                         f"Content type '{block_type}' is not supported.",
                         f"{block_param}.type",
@@ -2508,7 +2437,7 @@ def validate_public_request(request_body, validated_images=None):
         if (
             not isinstance(value, (int, float))
             or isinstance(value, bool)
-            or not math.isfinite(value)
+            or (isinstance(value, float) and not math.isfinite(value))
         ):
             return invalid(f"{field} must be a finite number.", field, "invalid_type")
         if not minimum <= value <= maximum:
@@ -2526,7 +2455,10 @@ def validate_public_request(request_body, validated_images=None):
                 "invalid_type",
             )
         output_token_limit = (
-            MAX_IMAGE_OUTPUT_TOKENS if images else MAX_OUTPUT_TOKENS
+            MAX_IMAGE_OUTPUT_TOKENS
+            if images or (ENABLE_IMAGE_INPUT and (
+                request_body.get("previous_response_id") or request_body.get("conversation_id")
+            )) else MAX_OUTPUT_TOKENS
         )
         if not 1 <= value <= output_token_limit:
             return invalid(
@@ -2556,10 +2488,19 @@ def hash_api_key(key):
 
 
 def key_doc_is_active(key_doc):
-    return key_is_active(
-        key_doc, current_policy_collection("courses", courses_col),
-        current_policy_collection("users", users_col),
+    if not isinstance(key_doc, dict):
+        return False
+    # Optional collections in the shared policy helper must not make account
+    # or course checks optional when authenticating an API request.
+    course_key = "course_id" in key_doc
+    needs_user = key_doc.get("key_scope") == "user-default" or (
+        course_key and normalize_identity(key_doc.get("owner_type")) != "group"
     )
+    courses = current_policy_collection("courses", courses_col) if course_key else None
+    users = current_policy_collection("users", users_col) if needs_user else None
+    if (course_key and courses is None) or (needs_user and users is None):
+        raise RuntimeError("Key policy storage is unavailable.")
+    return key_is_active(key_doc, courses, users)
 
 
 def current_policy_collection(name, collection):
@@ -2596,7 +2537,9 @@ def has_valid_internal_proxy_secret():
     if not INTERNAL_PROXY_SECRET:
         return False
     provided = request.headers.get("X-Rocky-Internal-Secret", "")
-    return bool(provided) and hmac.compare_digest(provided, INTERNAL_PROXY_SECRET)
+    return bool(provided) and hmac.compare_digest(
+        provided.encode("utf-8"), INTERNAL_PROXY_SECRET.encode("utf-8")
+    )
 
 
 def forwarded_identity_headers_present():
@@ -2670,7 +2613,7 @@ def is_trusted_web_request(key_doc):
 
 def find_valid_key_doc(collection, query):
     if collection is None:
-        return None
+        raise RuntimeError("Key storage is unavailable.")
     key_doc = collection.find_one(query)
     if key_doc_is_active(key_doc):
         return key_doc
@@ -2682,15 +2625,7 @@ def current_api_keys_collection():
     if not MONGITA_KEY_READ_REFRESH_ENABLED:
         return api_keys_col
 
-    try:
-        database = MongitaClientDisk(str(MONGITA_PATH))[DB_NAME]
-        return database["api_keys"]
-    except Exception as exc:
-        logging.warning(
-            "Could not refresh local API key records. error_type=%s",
-            type(exc).__name__,
-        )
-        return None
+    return MongitaClientDisk(str(MONGITA_PATH))[DB_NAME]["api_keys"]
 
 
 def development_auth_bypass_enabled():
@@ -2747,24 +2682,54 @@ def response_owner_scope(key_doc):
         context = get_forwarded_user_context()
         return f"web-user:{context['user_id']}"
     credential_id = (
-        key_doc.get("key_id")
+        key_doc.get("credential_id")
+        or key_doc.get("key_id")
         or key_doc.get("hash")
         or get_owner_id(key_doc)
     )
     return f"credential:{credential_id}"
 
 
+CONTEXT_ERROR_MESSAGE = "Response storage is temporarily unavailable."
+CONTEXT_ERROR_CODE = "response_storage_unavailable"
+
+
+def context_unavailable(interaction, error, *, model_metrics=None, request_body=None):
+    app.logger.warning(
+        "chat.context_unavailable request_id=%s error_type=%s",
+        interaction.get("request_id"), type(error).__name__,
+    )
+    return terminal_telemetry_json(
+        interaction, api_error(CONTEXT_ERROR_MESSAGE, error_type="server_error", code=CONTEXT_ERROR_CODE),
+        503, "failed", error_stage="conversation", error_type=CONTEXT_ERROR_CODE,
+        model_metrics=model_metrics,
+        additional_fields=telemetry_model_fields(request_body, model_metrics) if request_body else None,
+    )
+
+
+def store_completed_response(payload, owner_scope, history, current_messages):
+    """Save the same continuation for buffered and streamed output."""
+    messages = [*history, *current_messages]
+    text = payload["output_text"]
+    if text.strip():
+        messages.append({"role": "assistant", "content": [{"type": "output_text", "text": text}]})
+    messages.extend(item for item in payload["output"] if is_tool_item(item))
+    save_response_context(payload["id"], owner_scope, messages)
+
+
 def load_response_context(response_id, owner_scope):
     if responses_col is None:
-        return None
+        raise RuntimeError("Response storage is unavailable.")
     response_doc = responses_col.find_one({
         "response_id": response_id,
         "owner_scope": owner_scope,
     })
-    if not isinstance(response_doc, dict):
+    if response_doc is None:
         return None
     context_messages = response_doc.get("context_messages")
-    return context_messages if isinstance(context_messages, list) else None
+    if not isinstance(context_messages, list) or not all(isinstance(m, dict) for m in context_messages):
+        raise ValueError("Invalid stored response context.")
+    return context_messages
 
 
 def save_response_context(response_id, owner_scope, context_messages):
@@ -2807,21 +2772,13 @@ def message_image_usage(message):
         if not isinstance(block, dict) or block.get("type") != "input_image":
             continue
         byte_length = block.get("byte_length")
-        if not isinstance(byte_length, int) or isinstance(byte_length, bool):
-            continue
-        if byte_length < 1:
-            continue
         width = block.get("width")
         height = block.get("height")
-        if (
-            not isinstance(width, int)
-            or isinstance(width, bool)
-            or width < 1
-            or not isinstance(height, int)
-            or isinstance(height, bool)
-            or height < 1
-        ):
-            continue
+        if (not all(isinstance(n, int) and not isinstance(n, bool) and n > 0
+                    for n in (byte_length, width, height))
+                or byte_length > MAX_IMAGE_BYTES or width * height > MAX_IMAGE_PIXELS):
+            # Old images may predate a lower per-image cap. Exclude this turn.
+            return MAX_IMAGES_PER_REQUEST + 1, 0, 0
         count += 1
         total_bytes += byte_length
         total_pixels += width * height
@@ -2862,11 +2819,13 @@ def messages_contain_images(messages):
     )
 
 
+def output_token_ceiling(messages):
+    return MAX_IMAGE_OUTPUT_TOKENS if messages_contain_images(messages) else MAX_OUTPUT_TOKENS
+
+
 def bounded_history_messages(history_messages, current_messages, instructions=None, reserved_chars=0):
     history = history_messages if isinstance(history_messages, list) else []
     original_history_count = len(history)
-    if not ENABLE_IMAGE_INPUT:
-        history = without_image_blocks(history)
     current_size = sum(message_character_count(message) for message in current_messages)
     if isinstance(instructions, str):
         current_size += len(instructions)
@@ -2889,29 +2848,35 @@ def bounded_history_messages(history_messages, current_messages, instructions=No
         MAX_IMAGE_TOTAL_PIXELS - current_image_pixels,
     )
 
+    # Walk backwards one user-led turn at a time. Assistant text, calls and
+    # results must never outlive the prompt that produced them.
     selected_reversed = []
-    for message in reversed(history):
-        size = message_character_count(message)
-        image_count, image_bytes, image_pixels = message_image_usage(message)
-        if (
-            size > remaining
-            or image_count > remaining_images
-            or image_bytes > remaining_image_bytes
-            or image_pixels > remaining_image_pixels
-        ):
+    end = len(history)
+    for start in range(len(history) - 1, -1, -1):
+        if start and history[start].get("role") != "user":
+            continue
+        turn = history[start:end]
+        end = start
+        if not ENABLE_IMAGE_INPUT:
+            stripped = without_image_blocks(turn)
+            if len(stripped) != len(turn):
+                continue  # An image-only prompt disappeared. Drop its answer too.
+            turn = stripped
+        if turn[0].get("role") == "assistant" or is_tool_item(turn[0]):
+            continue
+        for message in turn:
+            remaining -= message_character_count(message)
+            count, byte_count, pixel_count = message_image_usage(message)
+            remaining_images -= count
+            remaining_image_bytes -= byte_count
+            remaining_image_pixels -= pixel_count
+        if min(remaining, remaining_images, remaining_image_bytes, remaining_image_pixels) < 0:
             break
-        selected_reversed.append(message)
-        remaining -= size
-        remaining_images -= image_count
-        remaining_image_bytes -= image_bytes
-        remaining_image_pixels -= image_pixels
+        selected_reversed.extend(reversed(turn))
 
-    selected = list(reversed(selected_reversed))
-    # Trim a partially retained tool turn as a unit, including its parent prompt.
-    if len(selected) < len(history) and any(map(is_tool_item, selected)):
-        start = next((i for i, msg in enumerate(selected) if msg.get("role") == "user"), len(selected))
-        selected = selected[start:]
-    return selected, original_history_count - len(selected)
+    selected_reversed.reverse()
+    return selected_reversed, original_history_count - len(selected_reversed)
+
 
 def should_store_response(request_body):
     """Responses are stored by default; institutional telemetry is independent."""
@@ -2950,38 +2915,70 @@ def extract_user_message_text(request_body):
             return text
     return ""
 
-def get_or_create_conversation(user_id, conversation_id, first_message, user_context=None):
-    """
-    Reuses an existing conversation if conversation_id is provided.
-    Otherwise creates a new conversation document.
-    """
+
+class ConversationBusy(Exception):
+    """Another worker owns this website conversation."""
+
+
+# Longer than the normal queue + generation window. A crashed worker must
+# not leave a conversation locked permanently.
+TURN_LEASE_SECONDS = GRANITE_TIMEOUT_SECONDS + 60
+
+
+def renew_web_turn(interaction):
+    turn = interaction.get("web_turn")
+    if not turn:
+        return
+    expires = time.time() + TURN_LEASE_SECONDS
+    result = conversations_col.update_one(turn, {"$set": {"turn_expires": expires}})
+    if not result.matched_count:
+        raise ConversationBusy()
+    interaction["renew_turn_at"] = expires - TURN_LEASE_SECONDS / 2
+
+
+def release_web_turn(interaction):
+    turn = interaction.pop("web_turn", None)
+    if not turn:
+        return
+    try:
+        # A delayed close must never release a newer worker's claim.
+        conversations_col.update_one(turn, {"$set": {"active_turn": None, "turn_expires": None}})
+    except Exception as error:
+        app.logger.warning("chat.turn_release_failed request_id=%s error_type=%s",
+                           interaction["request_id"], type(error).__name__)
+
+
+def get_or_create_conversation(user_id, conversation_id, first_message, user_context=None, *, interaction):
+    """Claim before reading history. A new chat is born with its first turn claimed."""
+    owner = {"conversation_id": conversation_id or str(uuid4()), "user_id": user_id}
+    claim = {"active_turn": interaction["request_id"], "turn_expires": time.time() + TURN_LEASE_SECONDS}
+
     if conversation_id:
-        existing = conversations_col.find_one({
-            "conversation_id": conversation_id,
-            "user_id": user_id
+        existing = conversations_col.find_one(owner)
+        if not existing:
+            return None
+        if existing.get("active_turn") and (existing.get("turn_expires") or 0) > time.time():
+            raise ConversationBusy()
+        # Including expiry prevents taking over a turn renewed since the read.
+        expected = {**owner, "active_turn": {"$eq": existing.get("active_turn")},
+                    "turn_expires": {"$eq": existing.get("turn_expires")}}
+        if not conversations_col.update_one(expected, {"$set": claim}).matched_count:
+            raise ConversationBusy()
+    else:
+        context = user_context or {}
+        conversations_col.insert_one({
+            **owner, **claim,
+            "user_email": context.get("user_email"),
+            "user_name": context.get("user_name"),
+            "title": first_message[:60].strip() or "New Chat",
+            "created_at": utc_now(),
+            "updated_at": utc_now(),
         })
 
-        if existing:
-            return conversation_id
-        return None
+    interaction["web_turn"] = {**owner, "active_turn": claim["active_turn"]}
+    interaction["renew_turn_at"] = claim["turn_expires"] - TURN_LEASE_SECONDS / 2
+    return owner["conversation_id"]
 
-    new_conversation_id = str(uuid4())
-
-    title = first_message[:60].strip() or "New Chat"
-
-    context = user_context if isinstance(user_context, dict) else {}
-
-    conversations_col.insert_one({
-        "conversation_id": new_conversation_id,
-        "user_id": user_id,
-        "user_email": context.get("user_email"),
-        "user_name": context.get("user_name"),
-        "title": title,
-        "created_at": utc_now(),
-        "updated_at": utc_now()
-    })
-
-    return new_conversation_id
 
 def save_message(
     conversation_id,
@@ -2992,6 +2989,7 @@ def save_message(
     user_context=None,
     status="sent",
     input_images=None,
+    turn_id=None,
 ):
     """
     Saves one chat message to MongoDB/Mongita.
@@ -3003,6 +3001,7 @@ def save_message(
     message_id = str(uuid4())
     message_document = {
         "message_id": message_id,
+        "turn_id": turn_id,
         "conversation_id": conversation_id,
         "user_id": user_id,
         "user_email": context.get("user_email"),
@@ -3043,38 +3042,27 @@ def update_message_status(conversation_id, user_id, message_id, status):
     )
 
 def load_recent_messages(conversation_id, user_id, limit=20):
-    """
-    Loads the most recent messages for a conversation.
+    """Read only the newest eligible rows, in stable chronological order."""
+    if limit <= 0:
+        return []
+    newest = list(messages_col.find(
+        {"conversation_id": conversation_id, "user_id": user_id,
+         "status": {"$in": ["sent", None]}},  # Older messages may predate status.
+        sort=[("created_at", -1), ("_id", -1)], limit=limit,
+    ))
+    newest.reverse()
+    return newest
 
-    Sorting is done in Python so it works with both MongoDB and Mongita.
-    """
-    messages = list(messages_col.find({
-        "conversation_id": conversation_id,
-        "user_id": user_id
-    }))
-
-    messages = [
-        message
-        for message in messages
-        if message.get("status", "sent") == "sent"
-    ]
-    messages.sort(key=lambda item: item.get("created_at", ""))
-
-    return messages[-limit:]
 
 def load_conversation_messages(conversation_id, user_id):
     """
     Loads every message for one conversation owned by this user.
     Used for export, not model context.
     """
-    messages = list(messages_col.find({
-        "conversation_id": conversation_id,
-        "user_id": user_id
-    }))
-
-    messages.sort(key=lambda item: item.get("created_at", ""))
-
-    return messages
+    return list(messages_col.find(
+        {"conversation_id": conversation_id, "user_id": user_id},
+        sort=[("created_at", 1), ("_id", 1)],
+    ))
 
 def clean_conversation_for_list(conversation):
     return {
@@ -3180,33 +3168,30 @@ def format_conversation_markdown(conversation, messages):
     return "\n".join(lines)
 
 def messages_to_granite_input(messages):
-    """
-    Converts stored DB messages into the Rocky style input[] format
-    that granite-llm-server already knows how to parse.
-    """
-    granite_input = []
-
+    """Only replay complete web turns. Exports still include every row."""
+    history = []
+    prompt = None
     for message in messages:
         if message.get("status", "sent") != "sent":
+            prompt = None
             continue
-        role = message.get("role", "user")
-        content = str(message.get("content", ""))
-        input_images = message.get("input_images")
-        if not isinstance(input_images, list):
-            input_images = []
-
-        if not content.strip() and not input_images:
+        if message.get("role") == "user":
+            prompt = message
             continue
+        if (prompt and message.get("role") == "assistant"
+                and prompt.get("turn_id") == message.get("turn_id")):
+            text = prompt.get("content") or ""
+            answer = message.get("content") or ""
+            images = prompt.get("input_images") or []
+            if (text.strip() or images) and answer.strip():
+                blocks = [{"type": "input_text", "text": text}] if text.strip() else []
+                history.extend([
+                    {"role": "user", "content": [*blocks, *images]},
+                    {"role": "assistant", "content": [{"type": "output_text", "text": answer}]},
+                ])
+        prompt = None
+    return history
 
-        granite_input.append({
-            "role": role,
-            "content": ([{
-                "type": "input_text",
-                "text": content,
-            }] if content.strip() else []) + input_images,
-        })
-
-    return granite_input
 
 def extract_message_content_text(content):
     if isinstance(content, str):
@@ -3218,7 +3203,7 @@ def extract_message_content_text(content):
     for block in content:
         if not isinstance(block, dict):
             continue
-        if block.get("type") not in {"input_text", "output_text", "text"}:
+        if block.get("type") not in TEXT_BLOCK_TYPES:
             continue
         text = block.get("text")
         if isinstance(text, str) and text.strip():
@@ -3284,7 +3269,7 @@ def normalize_input_messages(input_value, validated_images=None):
                 if not isinstance(block, dict):
                     continue
                 block_type = block.get("type")
-                if block_type in {"input_text", "output_text", "text"}:
+                if block_type in TEXT_BLOCK_TYPES:
                     text = block.get("text")
                     if isinstance(text, str) and text.strip():
                         content.append({
@@ -3362,12 +3347,7 @@ def build_granite_payload_with_context(
         "model": INFERENCE_MODEL,
         "input": input_messages,
         "max_output_tokens": request_body.get(
-            "max_output_tokens",
-            (
-                MAX_IMAGE_OUTPUT_TOKENS
-                if messages_contain_images(input_messages)
-                else MAX_OUTPUT_TOKENS
-            ),
+            "max_output_tokens", output_token_ceiling(input_messages)
         ),
     }
 
@@ -3638,7 +3618,8 @@ def request_ai_stream(request_body, *, normalized=False):
 
 
 class PublicStreamFinalizationError(Exception):
-    def __init__(self, message, code, error_type="model_error"):
+    def __init__(self, message, code, error_type="model_error", stage="internal"):
+        self.stage = stage
         super().__init__(message)
         self.message = message
         self.code = code
@@ -3760,6 +3741,7 @@ class PublicResponseStream:
                     conversation_id=self.conversation_id,
                     user_id=self.user_id,
                     role="assistant",
+                    turn_id=self.interaction["request_id"],
                     content=self.output_text,
                     model=INFERENCE_MODEL,
                     user_context=self.chat_user_context,
@@ -3808,6 +3790,7 @@ class PublicResponseStream:
             ),
         )
         self._terminal_recorded = True
+        release_web_turn(self.interaction)
 
     def _complete(self, terminal_event):
         self.model_metrics = extract_granite_telemetry({
@@ -3829,6 +3812,7 @@ class PublicResponseStream:
             )
 
         if self.use_web_history:
+            renew_web_turn(self.interaction)
             update_message_status(
                 self.conversation_id,
                 self.user_id,
@@ -3840,6 +3824,7 @@ class PublicResponseStream:
                     conversation_id=self.conversation_id,
                     user_id=self.user_id,
                     role="assistant",
+                    turn_id=self.interaction["request_id"],
                     content=assistant_reply,
                     model=self.granite_stream.model,
                     user_context=self.chat_user_context,
@@ -3864,23 +3849,18 @@ class PublicResponseStream:
             response_payload["message_stored"] = bool(self.user_message_id)
 
         if self.store_response and not self.use_web_history:
-            assistant_context_message = {
-                "role": "assistant",
-                "content": [{
-                    "type": "output_text",
-                    "text": assistant_reply,
-                }],
-            }
-            save_response_context(
-                response_payload["id"],
-                self.owner_scope,
-                [
-                    *self.retained_history,
-                    *self.current_messages,
-                    *([assistant_context_message] if assistant_reply.strip() else []),
-                    *(item for item in response_payload["output"] if is_tool_item(item)),
-                ],
-            )
+            try:
+                store_completed_response(
+                    response_payload, self.owner_scope, self.retained_history, self.current_messages,
+                )
+            except Exception as error:
+                app.logger.warning(
+                    "chat.context_unavailable request_id=%s error_type=%s",
+                    self.interaction.get("request_id"), type(error).__name__,
+                )
+                raise PublicStreamFinalizationError(
+                    CONTEXT_ERROR_MESSAGE, CONTEXT_ERROR_CODE, CONTEXT_ERROR_CODE, "conversation",
+                ) from error
             self._response_context_saved = True
 
         additional_fields = telemetry_model_fields(
@@ -3914,8 +3894,12 @@ class PublicResponseStream:
                 "Request logging is unavailable.",
                 "request_logging_unavailable",
                 "request_persistence_failed",
+                "telemetry",
             )
         self._terminal_recorded = True
+        # Another turn can safely start once history and audit are final, even
+        # if the client hasn't drained or closed the last SSE frames yet.
+        release_web_turn(self.interaction)
         return response_payload
 
     def _record_delivery(self):
@@ -3965,6 +3949,8 @@ class PublicResponseStream:
 
             terminal_seen = False
             for granite_event in self.granite_stream:
+                if self.use_web_history and time.time() >= self.interaction.get("renew_turn_at", math.inf):
+                    renew_web_turn(self.interaction)
                 if granite_event is GRANITE_STREAM_HEARTBEAT:
                     # SSE comments are ignored by clients but force each proxy
                     # layer to observe a downstream disconnect while queued.
@@ -3999,12 +3985,14 @@ class PublicResponseStream:
                 if event_type == "completed":
                     try:
                         response_payload = self._complete(granite_event)
+                    except ConversationBusy:
+                        raise
                     except PublicStreamFinalizationError as error:
                         yield self._error_frame(
                             error.message,
                             error.code,
                             error.error_type,
-                            "telemetry" if error.code == "request_logging_unavailable" else "internal",
+                            error.stage,
                         )
                         return
                     except Exception as error:
@@ -4071,6 +4059,11 @@ class PublicResponseStream:
                     stage,
                     outcome,
                 )
+        except ConversationBusy:
+            yield self._error_frame(
+                "This conversation has moved on. Reload it before retrying.",
+                "conversation_busy", "conversation_busy", "conversation",
+            )
         except GraniteStreamError as error:
             message, code, stage, outcome = stream_failure_details(error.kind)
             yield self._error_frame(
@@ -4120,6 +4113,7 @@ class PublicResponseStream:
             else:
                 self._record_delivery()
         finally:
+            release_web_turn(self.interaction)
             self.granite_stream.close()
 
 

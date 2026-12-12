@@ -1,4 +1,26 @@
 /* App shell layout */
+.skip-link {
+	position: fixed;
+	top: var(--space-sm);
+	left: var(--space-sm);
+	z-index: var(--rk-z-toast);
+	padding: 10px var(--space-lg);
+	border-radius: var(--rk-radius-control);
+	background: var(--rk-surface);
+	color: var(--rk-link);
+	font-weight: var(--font-weight-semibold);
+	box-shadow: var(--rk-shadow-raised);
+	transform: translateY(-200%);
+}
+
+.skip-link:focus {
+	transform: translateY(0);
+}
+
+.app-content:focus {
+	outline: none;
+}
+
 .app-shell {
 	display: flex;
 	height: calc(100vh - var(--size-topbar-height));

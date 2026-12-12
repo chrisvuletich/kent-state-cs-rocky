@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+	courseParamFromPathname,
+	frameFromPathname,
 	appHref,
 	buildAppUrl,
 	isAccessibleRequestedFrame,
 	parseConversationId,
 	parseCourseId,
-	resolveAppFrame
+	resolveAppFrame,
+	rootRedirectTarget
 } from './appRoute';
 
 describe('app route state', () => {
@@ -38,9 +41,9 @@ describe('app route state', () => {
 		);
 		const url = buildAppUrl(current, { frame: 'courses', courseId: 42 });
 
-		expect(url.pathname).toBe('/');
-		expect(url.searchParams.get('frame')).toBe('courses');
-		expect(url.searchParams.get('course')).toBe('42');
+		expect(url.pathname).toBe('/courses/42');
+		expect(url.searchParams.has('frame')).toBe(false);
+		expect(url.searchParams.has('course')).toBe(false);
 		expect(url.searchParams.has('range')).toBe(false);
 		expect(url.searchParams.has('request')).toBe(false);
 		expect(url.searchParams.has('doc')).toBe(false);
@@ -53,13 +56,45 @@ describe('app route state', () => {
 				frame: 'chat',
 				conversationId: ' conversation-7 '
 			})
-		).toBe('/?conversation=conversation-7&frame=chat');
+		).toBe('/chat?conversation=conversation-7');
 		expect(
 			appHref(new URL('https://rocky.example/?frame=dashboard'), {
 				frame: 'help',
 				documentId: 'intro'
 			})
-		).toBe('/?doc=intro&frame=help');
+		).toBe('/help?doc=intro');
+	});
+
+	it('reads the screen and course from a path', () => {
+		expect(frameFromPathname('/chat')).toBe('chat');
+		expect(frameFromPathname('/courses/42')).toBe('courses');
+		expect(frameFromPathname('/login')).toBeNull();
+		expect(frameFromPathname('/')).toBeNull();
+		expect(courseParamFromPathname('/courses/42')).toBe('42');
+		expect(courseParamFromPathname('/courses')).toBeNull();
+		expect(courseParamFromPathname('/chat/42')).toBeNull();
+	});
+
+	it('sends "/" to the remembered page', () => {
+		expect(rootRedirectTarget(new URL('https://rocky.example/'), 'chat', false)).toBe('/chat');
+		expect(rootRedirectTarget(new URL('https://rocky.example/'), 'audit', false)).toBe(
+			'/dashboard'
+		);
+	});
+
+	it('turns links of the old ?frame= form into screen paths', () => {
+		const target = (query: string, isAdmin = false) =>
+			rootRedirectTarget(new URL(`https://rocky.example/?${query}`), 'dashboard', isAdmin);
+
+		expect(target('frame=courses&course=42')).toBe('/courses/42');
+		expect(target('course=42&frame=courses')).toBe('/courses/42');
+		expect(target('frame=chat&conversation=c-7')).toBe('/chat?conversation=c-7');
+		expect(target('frame=dashboard&doc=intro')).toBe('/help?doc=intro');
+		expect(target('frame=analytics&range=7d&course=CS-44001', true)).toBe(
+			'/analytics?course=CS-44001&range=7d'
+		);
+		expect(target('frame=audit&range=7d')).toBe('/dashboard');
+		expect(target('frame=unknown')).toBe('/dashboard');
 	});
 
 	it('parses only safe positive course IDs and non-empty conversation IDs', () => {

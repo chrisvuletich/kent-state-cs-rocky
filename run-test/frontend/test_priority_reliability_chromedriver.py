@@ -724,8 +724,7 @@ class PriorityReliabilityE2ETests(FrontendBrowserTestCase):
             message="Expected dashboard courses to use addressable links.",
         )
         self.assertEqual(course_card.tag_name.lower(), "a")
-        self.assertIn("frame=courses", course_card.get_attribute("href"))
-        self.assertIn("course=", course_card.get_attribute("href"))
+        self.assertRegex(course_card.get_attribute("href"), r"/courses/\d+$")
         course_card.click()
         self._assert_title("Courses")
 

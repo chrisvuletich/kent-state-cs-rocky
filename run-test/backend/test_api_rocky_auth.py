@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from mongita import MongitaClientMemory
+
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = ROOT / "api-rocky" / "api.py"
@@ -304,7 +306,8 @@ class ApiRockyAuthTests(unittest.TestCase):
         self.assertEqual(conversations[0].get("conversation_id"), "real-conversation")
 
     def test_recent_message_history_is_scoped_by_user_id(self):
-        api_rocky.messages_col = FakeCollection(
+        api_rocky.messages_col = MongitaClientMemory().synthetic.messages
+        api_rocky.messages_col.insert_many(
             [
                 {
                     "conversation_id": "shared-id",

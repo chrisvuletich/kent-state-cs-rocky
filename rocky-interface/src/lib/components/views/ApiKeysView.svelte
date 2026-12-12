@@ -136,7 +136,9 @@
 
 	function formatDate(value: string): string {
 		const date = new Date(value);
-		return value && !Number.isNaN(date.getTime()) ? date.toLocaleString() : '—';
+		return value && !Number.isNaN(date.getTime())
+			? date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+			: '—';
 	}
 
 	function semesterValue(value: string): number {
@@ -328,7 +330,7 @@
 					>
 				</div>{/if}
 			<div class="table-container">
-				<table class="data-table audit-table">
+				<table class="data-table audit-table api-keys-table">
 					<thead
 						><tr
 							><th
@@ -380,7 +382,7 @@
 									><td>{key.course.semester}</td><td
 										><strong>{findOwner(key).name}</strong><br /><span>{findOwner(key).email}</span
 										></td
-									><td>{findOwner(key).role}</td><td
+									><td class="table-role-cell">{findOwner(key).role}</td><td
 										>{key.course.name}<br /><span>{key.course.code || '—'}</span></td
 									><td>{key.keyName}</td><td
 										><span

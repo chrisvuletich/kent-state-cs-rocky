@@ -1,0 +1,52 @@
+/* Syntax colours for highlighted code blocks. Colours come from the theme tokens. */
+.hljs-comment,
+.hljs-quote,
+.hljs-meta {
+	color: var(--rk-code-comment);
+	font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-doctag,
+.hljs-section {
+	color: var(--rk-code-keyword);
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-attr {
+	color: var(--rk-code-string);
+}
+
+.hljs-number,
+.hljs-literal,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-deletion {
+	color: var(--rk-code-number);
+}
+
+.hljs-title,
+.hljs-name,
+.hljs-selector-id,
+.hljs-selector-class {
+	color: var(--rk-code-title);
+}
+
+.hljs-built_in,
+.hljs-type,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-attribute {
+	color: var(--rk-code-builtin);
+}
+
+.hljs-emphasis {
+	font-style: italic;
+}
+
+.hljs-strong {
+	font-weight: var(--font-weight-bold);
+}

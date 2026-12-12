@@ -150,6 +150,11 @@ heartbeats; blank lines are framing keepalives, not stream events, and the Rocky
 Granite client must surface them only as its private heartbeat sentinel rather
 than decoding them as events.
 
+Both waiting and immediately admitted streams send a blank line before
+contacting Ollama. Keepalives continue during connection and header waits.
+If opening Ollama fails after that first line, the only event is a terminal
+error. Validation and immediate queue rejections still return ordinary JSON.
+
 After admission and a successful provider connection, the existing private
 event sequence remains:
 
@@ -157,7 +162,8 @@ event sequence remains:
 2. zero or more `delta` events while output is being produced
 3. exactly one `completed` or `error` event
 
-Successful completion requires at least one non-empty delta. Token-limit
+Successful text completion requires visible text; validated function calls
+may complete without text. Token-limit
 exhaustion is the exception: private `completed` may have zero deltas when
 `telemetry.provider.stop_reason` is `length`; Rocky emits `response.incomplete`
 instead of `response.completed`. Queueing must not expose Ollama events directly.
@@ -243,6 +249,9 @@ change readiness health.
 
 ## Timeout ordering
 
+For both transports the Ollama timeout is a monotonic deadline from provider
+startup, not an idle-read timeout. Neither private reasoning, heartbeats nor
+visible deltas extend the budget. Queue time is measured separately.
 For buffered requests, every downstream timeout must cover the maximum queue
 wait plus the maximum Ollama request time and a small transport margin:
 

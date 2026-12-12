@@ -1,5 +1,6 @@
 flask
 requests
+httpx>=0.28.1,<1
 python-dotenv
 psutil
 Pillow>=10.0,<13.0

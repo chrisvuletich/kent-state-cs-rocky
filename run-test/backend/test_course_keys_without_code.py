@@ -2,7 +2,7 @@ from copy import deepcopy
 import hashlib
 from unittest.mock import patch
 
-from backend.course_actions import delete_course_api_keys, regenerate_course_api_key
+from backend.course_actions import regenerate_course_api_key
 from test_api_rocky_auth import api_rocky
 from test_support import BackendTestCase, main
 
@@ -92,10 +92,10 @@ class CourseKeysWithoutCodeTests(BackendTestCase):
         main.api_keys.insert_one({"c_id": "", "owner_id": "unrelated", "slot_index": 1})
         unrelated = self._unrelated_keys()
         expected_deleted = main.api_keys.count_documents({"course_id": 3})
-        result = self.client.delete("/courses/3/api-key", headers=self.admin_headers)
+        result = self.client.delete("/courses/3/api-keys", json={"confirm": "DELETE ALL KEYS"}, headers=self.admin_headers)
         self.assertEqual(result.status_code, 200, result.json)
         self.assertEqual(result.json["deleted"], expected_deleted)
-        self.assertEqual(main.api_keys.count_documents({"course_id": 3}), 0)
+        self.assertFalse(any(row.get("hash") for row in main.api_keys.find({"course_id": 3})))
         self.assertEqual(self._unrelated_keys(), unrelated)
 
     def test_delete_course_without_code_cleans_up_its_keys(self):
@@ -114,7 +114,8 @@ class CourseKeysWithoutCodeTests(BackendTestCase):
             "course_id": 3, "c_id": course["code"], "owner_id": "unrelated", "slot_index": 1,
         })
         unrelated = deepcopy(main.api_keys.find_one({"course_id": 3, "owner_id": "unrelated"}))
-        delete_course_api_keys(course, main.api_keys)
+        response = self.client.delete("/courses/1", headers=self.admin_headers)
+        self.assertEqual(response.status_code, 200)
         self.assertEqual(main.api_keys.find_one({"_id": unrelated["_id"]}), unrelated)
 
     def test_course_history_is_scoped_by_id_even_when_codes_are_missing_or_equal(self):
@@ -134,10 +135,7 @@ class CourseKeysWithoutCodeTests(BackendTestCase):
 
     def test_missing_both_identifiers_never_creates_or_deletes_keys(self):
         before = deepcopy(list(main.api_keys.find()))
-        for action in (
-            lambda: regenerate_course_api_key({}, main.api_keys, self.student_id),
-            lambda: delete_course_api_keys({}, main.api_keys),
-        ):
-            with self.assertRaises(ValueError):
-                action()
+        with self.assertRaises(ValueError):
+            regenerate_course_api_key({}, main.api_keys, self.student_id)
+        self.assertEqual(main._iter_course_api_keys({}), [])
         self.assertEqual(list(main.api_keys.find()), before)
