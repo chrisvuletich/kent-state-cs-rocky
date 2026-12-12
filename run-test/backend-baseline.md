@@ -65,7 +65,8 @@ No running server, test URI, application secrets or data are required. It starts
 a temporary local process, checks its PID before writes, uses randomized names,
 pipes a synthetic archive to a separate restore namespace and stops the process.
 It does not test production access control, network configuration or backups.
-Missing tools fail the gate. CI's regular unit tests alone do not satisfy it.
+Missing tools fail the gate. CI runs this suite in a MongoDB container and
+the loopback transport tests in the Granite job. Neither requires live credentials.
 
 The baseline files mix regression tests with **known-defect characterizations**.
 Only assertions marked BUG expect an existing defect. Replace those assertions
@@ -91,7 +92,12 @@ and classroom load measurements for tuning; these fixtures are not benchmarks.
 - Check that the first keepalive precedes provider headers. Timeouts should
   release capacity, produce HTTP 504 for buffered calls or a terminal error
   after stream commitment, and never report a false completion. In live
-  smoke tests watch long reasoning/image requests against the 150 s default.
+  smoke tests time long reasoning/image requests against the 150 s default.
+  Use a deployment-test key, wait for an idle queue, and compare buffered and
+  streamed runs with representative text and image prompts. Check terminal
+  status, token counts, generation duration and queue wait separately. A
+  timeout is not token exhaustion. Do not raise the deadline without checking
+  the downstream timeout ladder and impact on students waiting in the queue.
 
 ## Phase 5: website turns and continuation budgets
 

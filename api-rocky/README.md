@@ -89,6 +89,15 @@ messages are paired by adjacency. Viewing and exporting history still includes
 failed, pending and older messages. Both website and API history are trimmed
 by whole user turns, including any associated function calls and results.
 The current input and instructions take priority over stored history.
+Text-block separators count against the same character budget as history.
+If a valid function result and its required pending turn cannot fit together,
+Rocky returns 400 `input_too_large` before inference. Shorten the results or
+start a new request. Unknown call IDs remain validation errors.
+
+MongoDB history reads fetch image metadata first and only retrieve the images
+retained for inference. The private conversation list, detail and export routes
+return JSON 503 on storage outages. A failed sidebar timestamp refresh does not
+invalidate an already saved message.
 
 The output ceiling applies to the final model input. An image retained from
 history qualifies for the image limit even if the follow-up is text. If the
@@ -131,7 +140,8 @@ After streaming begins, check for a final `error` event even when HTTP status is
 - Missing or differently owned previous responses return 404 `response_not_found`.
   A failed context read or write returns 503 `response_storage_unavailable` or
   the corresponding stream error. A write failure can occur after generation;
-  don't treat partial output as a saved continuation.
+  don't treat partial output as a saved continuation. When audit storage is
+  available, Rocky retains generated text separately from the public error.
 
 Generation-token exhaustion is separate from rate limiting. When the provider
 reports `stop_reason: length`, buffered responses return HTTP 200 with

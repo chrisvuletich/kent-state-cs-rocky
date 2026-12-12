@@ -719,6 +719,9 @@ def redact_tool_json(text, *, arguments):
         parsed = json.loads(text)
         if not isinstance(parsed, (dict, list)):
             return "[REDACTED]" if arguments else text
+        # Decoding JSON inside a valid string can introduce lone surrogates.
+        if not loggable_json(parsed):
+            return "[REDACTED]"
         safe = redact_structured_secrets(parsed, tool_items=False)
         return compact(safe)
     except (ValueError, RecursionError):
@@ -781,6 +784,13 @@ def telemetry_client_record():
 
 def telemetry_request_record(payload=None, raw_body=None):
     body = redact_structured_secrets(payload) if isinstance(payload, dict) else None
+    # Never stringify malformed objects or derive summaries from unredacted input.
+    fields = body or {}
+
+    def summary(name):
+        value = fields.get(name)
+        return optional_text(value, 256) if isinstance(value, str) else None
+
     malformed_body = None
     if body is None and isinstance(raw_body, (bytes, bytearray)):
         encoded = bytes(raw_body)
@@ -793,14 +803,14 @@ def telemetry_request_record(payload=None, raw_body=None):
         "body": body,
         "raw_body": None,
         "malformed_body": malformed_body,
-        "model": optional_text(payload.get("model"), 256) if isinstance(payload, dict) else None,
-        "store": payload.get("store") if isinstance(payload, dict) and isinstance(payload.get("store"), bool) else None,
-        "conversation_id": optional_text(payload.get("conversation_id"), 256) if isinstance(payload, dict) else None,
-        "previous_response_id": optional_text(payload.get("previous_response_id"), 256) if isinstance(payload, dict) else None,
-        "instructions_text": payload.get("instructions") if isinstance(payload, dict) and isinstance(payload.get("instructions"), str) else None,
-        "input_text": extract_user_message_text(payload) if isinstance(payload, dict) else None,
+        "model": summary("model"),
+        "store": fields.get("store") if isinstance(fields.get("store"), bool) else None,
+        "conversation_id": summary("conversation_id"),
+        "previous_response_id": summary("previous_response_id"),
+        "instructions_text": fields.get("instructions") if isinstance(fields.get("instructions"), str) else None,
+        "input_text": extract_user_message_text(body) if body is not None else None,
         "parameters": {
-            field: redact_structured_secrets(payload[field])
+            field: fields[field]
             for field in (
                 "frequency_penalty",
                 "max_output_tokens",
@@ -809,7 +819,7 @@ def telemetry_request_record(payload=None, raw_body=None):
                 "temperature",
                 "top_p",
             )
-            if isinstance(payload, dict) and field in payload
+            if field in fields
         },
     }
     return record
@@ -925,6 +935,7 @@ def finish_telemetry_interaction(
     model_metrics=None,
     *,
     response_payload=None,
+    generated_text=None,
     http_status=None,
     error_stage=None,
     error_type=None,
@@ -934,7 +945,9 @@ def finish_telemetry_interaction(
         return False
     response_record = {
         "body": redact_structured_secrets(response_payload) if isinstance(response_payload, dict) else None,
-        "output_text": response_payload.get("output_text") if isinstance(response_payload, dict) and isinstance(response_payload.get("output_text"), str) else None,
+        "output_text": generated_text if generated_text is not None else (
+            response_payload.get("output_text") if isinstance(response_payload, dict) else None
+        ),
         "stop_reason": (model_metrics or {}).get("stop_reason"),
     }
     terminal_record = {
@@ -1119,6 +1132,7 @@ def terminal_telemetry_json(
     outcome,
     *,
     model_metrics=None,
+    generated_text=None,
     error_stage=None,
     error_type=None,
     additional_fields=None,
@@ -1131,6 +1145,7 @@ def terminal_telemetry_json(
         outcome,
         model_metrics,
         response_payload=payload,
+        generated_text=generated_text,
         http_status=status,
         error_stage=error_stage,
         error_type=error_type,
@@ -1783,6 +1798,12 @@ def rocky_api(interaction):
                 400, "rejected", error_stage="validation", error_type="invalid_request",
             )
 
+        if use_web_history and DB_BACKEND == "mongodb":
+            try:
+                load_retained_images(retained_history, conversation_id, user_id)
+            except Exception as error:
+                return context_unavailable(interaction, error)
+
         request_record["model_input"] = telemetry_model_input_record(model_request)
         request_record["image_inputs"] = [
             image.telemetry_record()
@@ -1951,6 +1972,7 @@ def rocky_api(interaction):
             except Exception as error:
                 return context_unavailable(
                     interaction, error, model_metrics=model_metrics, request_body=request_body,
+                    generated_text=assistant_reply,
                 )
             response_context_saved = True
     except ConversationBusy:
@@ -1961,6 +1983,15 @@ def rocky_api(interaction):
             api_error("Another message is already in progress in this conversation. Try again shortly.",
                       param="conversation_id", code="conversation_busy"),
             409, "rejected", error_stage="conversation", error_type="conversation_busy",
+        )
+    except ContextLimitExceeded:
+        return terminal_telemetry_json(
+            interaction, api_error(
+                "The pending function exchange and current input exceed the context limit. "
+                "Shorten the results or start a new request.",
+                param="input", code="input_too_large",
+            ),
+            400, "rejected", error_stage="validation", error_type="invalid_request",
         )
     except ToolError as error:
         return terminal_telemetry_json(
@@ -2062,6 +2093,23 @@ def rocky_api(interaction):
         required_logging_failure_fields=required_logging_failure_fields,
     )
 
+def conversation_storage_error(error):
+    app.logger.warning("chat.history_unavailable error_type=%s", type(error).__name__)
+    return jsonify({"error": "Conversation storage is temporarily unavailable."}), 503
+
+
+def read_owned_conversation(conversation_id, user_id):
+    try:
+        conversation = conversations_col.find_one({
+            "conversation_id": conversation_id, "user_id": user_id,
+        })
+        if not conversation:
+            return None, None, (jsonify({"error": "Conversation not found"}), 404)
+        return conversation, load_conversation_messages(conversation_id, user_id), None
+    except Exception as error:
+        return None, None, conversation_storage_error(error)
+
+
 @app.route("/conversations/<conversation_id>/export", methods=["POST"])
 def export_conversation(conversation_id):
     payload = request.get_json(silent=True)
@@ -2081,18 +2129,9 @@ def export_conversation(conversation_id):
 
     user_id = chat_user_context["user_id"]
 
-    conversation = conversations_col.find_one({
-        "conversation_id": conversation_id,
-        "user_id": user_id
-    })
-
-    if not conversation:
-        return jsonify({"error": "Conversation not found"}), 404
-
-    messages = load_conversation_messages(
-        conversation_id=conversation_id,
-        user_id=user_id
-    )
+    conversation, messages, failure = read_owned_conversation(conversation_id, user_id)
+    if failure is not None:
+        return failure
 
     export_format = str(payload.get("format", "json")).lower().strip()
 
@@ -2146,18 +2185,9 @@ def get_conversation(conversation_id):
 
     user_id = chat_user_context["user_id"]
 
-    conversation = conversations_col.find_one({
-        "conversation_id": conversation_id,
-        "user_id": user_id
-    })
-
-    if not conversation:
-        return jsonify({"error": "Conversation not found"}), 404
-
-    messages = load_conversation_messages(
-        conversation_id=conversation_id,
-        user_id=user_id
-    )
+    conversation, messages, failure = read_owned_conversation(conversation_id, user_id)
+    if failure is not None:
+        return failure
 
     return jsonify({
         "conversation": clean_conversation_for_list(conversation),
@@ -2186,9 +2216,10 @@ def list_conversations():
 
     user_id = chat_user_context["user_id"]
 
-    conversations = list(conversations_col.find({
-        "user_id": user_id
-    }))
+    try:
+        conversations = list(conversations_col.find({"user_id": user_id}))
+    except Exception as error:
+        return conversation_storage_error(error)
 
     conversations.sort(
         key=lambda item: item.get("updated_at", ""),
@@ -2316,12 +2347,12 @@ def validate_public_request(request_body, validated_images=None):
                     validate_item(message, message_param)
                 except ToolError as error:
                     return invalid(str(error), error.param)
-                input_character_count += len(compact(message))
+                input_character_count += message_character_count(message)
                 continue
             role = message.get("role", "user")
             if role not in ("user", "assistant", "system", "developer"):
                 return invalid(
-                    f"Unsupported input role '{role}'.",
+                    "Unsupported input role. Expected user, assistant, system or developer.",
                     f"{message_param}.role",
                     "unsupported_role",
                 )
@@ -2330,7 +2361,7 @@ def validate_public_request(request_body, validated_images=None):
             if isinstance(content, str):
                 if not content.strip():
                     return invalid("Message content must not be empty.", f"{message_param}.content")
-                input_character_count += len(content)
+                input_character_count += message_character_count(message)
                 continue
             if not isinstance(content, list) or not content:
                 return invalid(
@@ -2361,7 +2392,7 @@ def validate_public_request(request_body, validated_images=None):
                 text = block.get("text")
                 if not isinstance(text, str) or not text.strip():
                     return invalid("Text content must not be empty.", f"{block_param}.text")
-                input_character_count += len(text)
+            input_character_count += message_character_count(message)
         if not user_message_present and not (request_body.get("previous_response_id") and any(map(is_tool_item, input_value))):
             return invalid("input must contain at least one user message.", "input")
     else:
@@ -2694,7 +2725,7 @@ CONTEXT_ERROR_MESSAGE = "Response storage is temporarily unavailable."
 CONTEXT_ERROR_CODE = "response_storage_unavailable"
 
 
-def context_unavailable(interaction, error, *, model_metrics=None, request_body=None):
+def context_unavailable(interaction, error, *, model_metrics=None, request_body=None, generated_text=None):
     app.logger.warning(
         "chat.context_unavailable request_id=%s error_type=%s",
         interaction.get("request_id"), type(error).__name__,
@@ -2702,7 +2733,7 @@ def context_unavailable(interaction, error, *, model_metrics=None, request_body=
     return terminal_telemetry_json(
         interaction, api_error(CONTEXT_ERROR_MESSAGE, error_type="server_error", code=CONTEXT_ERROR_CODE),
         503, "failed", error_stage="conversation", error_type=CONTEXT_ERROR_CODE,
-        model_metrics=model_metrics,
+        model_metrics=model_metrics, generated_text=generated_text,
         additional_fields=telemetry_model_fields(request_body, model_metrics) if request_body else None,
     )
 
@@ -2823,6 +2854,10 @@ def output_token_ceiling(messages):
     return MAX_IMAGE_OUTPUT_TOKENS if messages_contain_images(messages) else MAX_OUTPUT_TOKENS
 
 
+class ContextLimitExceeded(Exception):
+    """A continuation needs a prior exchange that cannot fit in the budget."""
+
+
 def bounded_history_messages(history_messages, current_messages, instructions=None, reserved_chars=0):
     history = history_messages if isinstance(history_messages, list) else []
     original_history_count = len(history)
@@ -2910,9 +2945,8 @@ def extract_user_message_text(request_body):
     for message in reversed(input_value):
         if not isinstance(message, dict) or message.get("role", "user") != "user":
             continue
-        text = extract_message_content_text(message.get("content"))
-        if text:
-            return text
+        # Image-only prompts have no text. Do not borrow a previous prompt.
+        return extract_message_content_text(message.get("content"))
     return ""
 
 
@@ -3015,17 +3049,16 @@ def save_message(
         message_document["input_images"] = input_images
     messages_col.insert_one(message_document)
 
-    conversations_col.update_one(
-        {
-            "conversation_id": conversation_id,
-            "user_id": user_id
-        },
-        {
-            "$set": {
-                "updated_at": utc_now()
-            }
-        }
-    )
+    # The message is durable. A failed sidebar refresh must not trigger another
+    # insert or stop the caller from updating this message's delivery status.
+    try:
+        conversations_col.update_one(
+            {"conversation_id": conversation_id, "user_id": user_id},
+            {"$set": {"updated_at": message_document["created_at"]}},
+        )
+    except Exception as error:
+        app.logger.warning("chat.timestamp_update_failed message_id=%s error_type=%s",
+                           message_id, type(error).__name__)
 
     return message_id
 
@@ -3045,13 +3078,48 @@ def load_recent_messages(conversation_id, user_id, limit=20):
     """Read only the newest eligible rows, in stable chronological order."""
     if limit <= 0:
         return []
+    # MongoDB can exclude nested fields. Budget using image metadata before
+    # downloading potentially many megabytes of discarded image payloads.
+    options = {"projection": {"input_images.image_base64": 0}} if DB_BACKEND == "mongodb" else {}
     newest = list(messages_col.find(
         {"conversation_id": conversation_id, "user_id": user_id,
          "status": {"$in": ["sent", None]}},  # Older messages may predate status.
-        sort=[("created_at", -1), ("_id", -1)], limit=limit,
+        sort=[("created_at", -1), ("_id", -1)], limit=limit, **options,
     ))
+    if DB_BACKEND == "mongodb":
+        for row in newest:
+            for image in row.get("input_images") or []:
+                image["_source_id"] = row["_id"]
     newest.reverse()
     return newest
+
+
+def load_retained_images(history, conversation_id, user_id):
+    """Restore only retained website images, never current input or API history."""
+    pending = {}
+    for message in history:
+        for block in message["content"]:
+            if block.get("type") == "input_image":
+                pending.setdefault(block.pop("_source_id"), []).append(block)
+    if not pending:
+        return
+    rows = messages_col.find(
+        {"_id": {"$in": list(pending)}, "conversation_id": conversation_id, "user_id": user_id,
+         "role": "user", "status": {"$in": ["sent", None]}},
+        projection={"input_images": 1},
+    )
+    for row in rows:
+        expected = pending.pop(row["_id"])
+        images = row["input_images"]
+        if len(images) != len(expected):
+            raise ValueError("Stored image count changed.")
+        for block, image in zip(expected, images):
+            encoded = image.pop("image_base64")
+            if block != image:
+                raise ValueError("Stored image metadata changed.")
+            block["image_base64"] = encoded
+    if pending:
+        raise ValueError("Stored images unavailable.")
 
 
 def load_conversation_messages(conversation_id, user_id):
@@ -3334,6 +3402,11 @@ def build_granite_payload_with_context(
     )
     input_messages = [*retained_history, *current_messages]
     if tool_history:
+        # The full sequence was validated above. A result at the start must
+        # resolve calls from the newest user turn, never a client-supplied ID
+        # from an older turn. Trimming either keeps that turn or drops it all.
+        if not retained_history and current_messages[0].get("type") == "function_call_output":
+            raise ContextLimitExceeded()
         validate_sequence(input_messages)
     if (tool_history or functions) and messages_contain_images(input_messages):
         raise ToolError("tools", "Functions with image history are not supported.")

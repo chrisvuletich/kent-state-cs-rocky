@@ -95,12 +95,12 @@ class OllamaStreamingClientTests(unittest.TestCase):
         }
         with (
             patch.object(
-                ollama_client.requests,
+                httpx,
                 "get",
                 return_value=tags,
             ) as get,
             patch.object(
-                ollama_client.requests,
+                httpx,
                 "post",
                 return_value=details,
             ) as post,
@@ -113,23 +113,32 @@ class OllamaStreamingClientTests(unittest.TestCase):
         post.assert_called_once_with(
             ollama_client.OLLAMA_BASE_URL + "/api/show",
             json={"model": "gemma4:latest"},
+            trust_env=False,
             timeout=ollama_client.OLLAMA_READY_TIMEOUT_SECONDS,
         )
         get.assert_not_called()
 
         details.json.return_value = {"capabilities": ["completion"]}
         with (
-            patch.object(ollama_client.requests, "get", return_value=tags),
-            patch.object(ollama_client.requests, "post", return_value=details),
+            patch.object(httpx, "get", return_value=tags),
+            patch.object(httpx, "post", return_value=details),
         ):
             self.assertFalse(ollama_client.check_ollama_readiness(
                 "gemma4:latest",
                 require_vision=True,
             ))
 
+    def test_readiness_uses_direct_network_and_handles_transport_failure(self):
+        with patch.object(httpx, "get", side_effect=httpx.ConnectError("unavailable")) as get:
+            self.assertFalse(ollama_client.check_ollama_readiness("fixture"))
+            self.assertFalse(get.call_args.kwargs["trust_env"])
+        with patch.object(httpx, "post", side_effect=httpx.ReadTimeout("unavailable")) as post:
+            self.assertFalse(ollama_client.check_ollama_readiness("fixture", require_tools=True))
+            self.assertFalse(post.call_args.kwargs["trust_env"])
+
     def test_readiness_requires_thinking_and_any_other_enabled_capabilities(self):
         details = Mock()
-        with patch.object(ollama_client.requests, "post", return_value=details):
+        with patch.object(httpx, "post", return_value=details):
             for caps, vision, expected in [
                 (["vision"], False, False), (["thinking"], False, False),
                 (["thinking", "tools"], False, True), (["thinking", "tools", "vision"], True, True),

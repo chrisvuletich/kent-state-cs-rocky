@@ -47,13 +47,16 @@ curl -N http://127.0.0.1:5002/generate \
   }'
 ```
 
-Install the updated `requirements.txt` before restarting the bridge. Generation
-uses HTTPX with a direct connection to `OLLAMA_BASE_URL` (no environment proxy).
+Install the updated `requirements.txt` before restarting the bridge. Readiness
+and generation use HTTPX directly to `OLLAMA_BASE_URL` (no environment proxy).
 The existing `ROCKY_OLLAMA_TIMEOUT_SECONDS` (default 150) is one elapsed-time
 budget for connection, headers and response, separate from queue wait. Receiving
 thinking or output does not reset it. Both transports require boolean
 `done: true` and bound provider bodies to 16 MiB; NDJSON lines are capped at
 1 MiB. An unfinished buffered response is not a successful answer.
+Explicit completion reasons must agree and be `stop` or `length`. A text
+response may omit the reason, but proposed function calls require the native
+`done_reason: "stop"`. A fallback telemetry field alone cannot release a call.
 
 Accepted streams send a blank keepalive before opening Ollama. Further
 keepalives cover the wait for headers as well as gaps in visible text.

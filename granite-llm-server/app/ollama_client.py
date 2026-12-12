@@ -4,7 +4,6 @@ import json
 import time
 
 import httpx
-import requests
 
 from app.config import env_float, env_http_url
 from rocky_common.function_tools import ToolError, validated_calls
@@ -46,14 +45,15 @@ def check_ollama_readiness(model, *, require_vision=False, require_thinking=Fals
     if require_vision or require_thinking or require_tools:
         # Check the configured model and required capabilities in one call.
         try:
-            response = requests.post(
+            response = httpx.post(
                 OLLAMA_BASE_URL + "/api/show",
                 json={"model": model},
+                trust_env=False,
                 timeout=OLLAMA_READY_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
             details = response.json()
-        except (requests.RequestException, ValueError):
+        except (httpx.HTTPError, ValueError):
             return False
         capabilities = (
             details.get("capabilities")
@@ -66,13 +66,14 @@ def check_ollama_readiness(model, *, require_vision=False, require_thinking=Fals
                 and (not require_tools or "tools" in capabilities))
 
     try:
-        response = requests.get(
+        response = httpx.get(
             OLLAMA_BASE_URL + "/api/tags",
+            trust_env=False,
             timeout=OLLAMA_READY_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
         data = response.json()
-    except (requests.RequestException, ValueError):
+    except (httpx.HTTPError, ValueError):
         return False
 
     models = data.get("models") if isinstance(data, dict) else None
@@ -217,16 +218,23 @@ def _decode_frame(raw, telemetry):
         message["content"].encode("utf-8")
     except UnicodeEncodeError as error:
         raise OllamaCallError("invalid_response", telemetry) from error
+    # Never use cleaned-up telemetry as proof that a function call finished.
+    # Text-only replies may omit the reason. Reject contradictory indications
+    # before yielding any text from the offending frame.
+    reason = data.get("done_reason", data.get("stop_reason"))
+    if (("done_reason" in data or "stop_reason" in data)
+            and (not data["done"] or reason not in ("stop", "length")
+                 or data.get("stop_reason", reason) != reason)):
+        raise OllamaCallError("invalid_response", telemetry)
     if data["done"]:
         telemetry["provider"] = _extract_provider_telemetry(data)
-    return data["done"], message
+    return data["done"], message, data.get("done_reason")
 
 
-def _final_calls(calls, tools, parallel, telemetry):
-    reason = telemetry["provider"].get("stop_reason")
-    if reason == "length":
+def _final_calls(calls, tools, parallel, telemetry, native_reason):
+    if telemetry["provider"].get("stop_reason") == "length":
         return []
-    if calls and reason != "stop":
+    if calls and native_reason != "stop":
         raise OllamaCallError("invalid_response", telemetry)
     try:
         return validated_calls(calls, tools, parallel)
@@ -250,10 +258,10 @@ async def _buffered_chat(body, telemetry):
 
 def call_ollama_chat(model, messages, options=None, think=None, *, tools=(), parallel=False):
     body, telemetry = _build_chat_request(model, messages, options, think, stream=False, tools=tools)
-    done, message = asyncio.run(_buffered_chat(body, telemetry))
+    done, message, native_reason = asyncio.run(_buffered_chat(body, telemetry))
     if not done:
         raise OllamaCallError("invalid_response", telemetry)
-    calls = _final_calls(message.get("tool_calls", []), tools, parallel, telemetry)
+    calls = _final_calls(message.get("tool_calls", []), tools, parallel, telemetry, native_reason)
     content = message["content"]
     if not content.strip() and not calls and telemetry["provider"].get("stop_reason") != "length":
         raise OllamaCallError("invalid_response", telemetry)
@@ -285,7 +293,7 @@ class OllamaChatStream:
         async with _chat_response(self._body, self.telemetry, deadline) as response:
             yield STREAM_STARTED
             async for line in _iter_bounded_ndjson_lines(response, self.telemetry, deadline):
-                done, message = _decode_frame(line, self.telemetry)
+                done, message, native_reason = _decode_frame(line, self.telemetry)
                 calls = message.get("tool_calls", [])
                 if calls != []:
                     if self.tool_calls is None or not isinstance(calls, list) or len(self.tool_calls) + len(calls) > 16:
@@ -297,7 +305,9 @@ class OllamaChatStream:
                     yield message["content"]
                 if done:
                     if self.tool_calls:
-                        self.tool_calls = _final_calls(self.tool_calls, self._tools, self._parallel, self.telemetry)
+                        self.tool_calls = _final_calls(
+                            self.tool_calls, self._tools, self._parallel, self.telemetry, native_reason,
+                        )
                     if not visible and not self.tool_calls and self.telemetry["provider"].get("stop_reason") != "length":
                         raise OllamaCallError("invalid_response", self.telemetry)
                     return

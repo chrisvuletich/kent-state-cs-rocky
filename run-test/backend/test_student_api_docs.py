@@ -46,11 +46,17 @@ class StudentApiDocumentationTests(unittest.TestCase):
     def test_local_markdown_links_and_images_resolve(self):
         missing: list[str] = []
         link_pattern = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+        help_page = ROOT / "rocky-interface/src/routes/(app)/help/+page.svelte"
+        help_ids = set(re.findall(r"\bid:\s*'([^']+)'", REGISTRY.read_text(encoding="utf-8")))
 
         for document in documentation_files():
             for raw_target in link_pattern.findall(document.read_text(encoding="utf-8")):
                 target = raw_target.strip().strip("<>").split("#", 1)[0]
                 if not target or target.startswith(("http://", "https://", "mailto:", "/?")):
+                    continue
+                if target.startswith("/help?doc="):
+                    if not help_page.is_file() or target.removeprefix("/help?doc=") not in help_ids:
+                        missing.append(f"{document.relative_to(ROOT)} -> {raw_target}")
                     continue
                 resolved = (
                     STATIC_ROOT / target.lstrip("/")
