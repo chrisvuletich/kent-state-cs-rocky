@@ -23,7 +23,7 @@
 
 .management-intro {
 	margin: 0 0 16px;
-	color: var(--color-text-muted, #667085);
+	color: var(--rk-text-muted);
 }
 
 .user-filters,
@@ -91,6 +91,9 @@
 	font-size: 0.82rem;
 	background: var(--color-bg-secondary);
 	color: var(--color-text-secondary);
+}
+.role-badge {
+	text-transform: capitalize;
 }
 .role-admin {
 	background: var(--color-accent-light);

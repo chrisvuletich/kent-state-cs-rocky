@@ -223,7 +223,7 @@ image-count, decoded-byte, and pixel limits. Rocky verifies the real container,
 dimensions, and decoded size; a data URL's declared media type is not trusted by
 itself.
 
-See the [Image Input Example](/?frame=help&doc=image-input) for complete Python
+See the [Image Input Example](/help?doc=image-input) for complete Python
 and JavaScript examples.
 
 ## Streaming response
@@ -255,7 +255,7 @@ Validation failures that occur before streaming begins remain ordinary JSON
 errors with their normal non-200 HTTP status. If generation fails after the SSE
 response begins, Rocky sends a terminal `error` event; the already-sent HTTP
 status remains 200. See the
-[Streaming Example](/?frame=help&doc=streaming) for parsers that handle chunk
+[Streaming Example](/help?doc=streaming) for parsers that handle chunk
 boundaries and terminal errors.
 
 ## Successful response

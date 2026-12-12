@@ -48,7 +48,7 @@
 			return 'Instructor';
 		}
 		if (currentIdentifiers.some((identifier) => teacherAssistantIdentifiers.includes(identifier))) {
-			return 'Teacher Assistant';
+			return 'Teaching assistant';
 		}
 		return '';
 	}

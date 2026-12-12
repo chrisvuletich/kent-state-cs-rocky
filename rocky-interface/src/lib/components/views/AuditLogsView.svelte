@@ -83,7 +83,9 @@
 	}
 	function formatDate(value: string): string {
 		const date = new Date(value);
-		return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+		return Number.isNaN(date.getTime())
+			? value
+			: date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 	}
 </script>
 
@@ -148,9 +150,9 @@
 							>{:else}{#each logs as log (`${log.created}-${log.userId}-${log.action}`)}<tr
 									><td>{formatDate(log.created)}</td><td
 										><strong>{log.userName}</strong><br /><span>{log.userEmail}</span></td
-									><td>{log.userRole}</td><td>{log.action.replace(/-/g, ' ')}</td><td
-										>{log.course}</td
-									></tr
+									><td class="table-role-cell">{log.userRole}</td><td class="table-role-cell"
+										>{log.action.replace(/-/g, ' ')}</td
+									><td>{log.course}</td></tr
 								>{/each}{/if}</tbody
 					>
 				</table>

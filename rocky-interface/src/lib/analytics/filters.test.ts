@@ -38,7 +38,8 @@ describe('analytics URL filters', () => {
 
 	it('omits defaults and counts only active data filters', () => {
 		const url = analyticsUrl(new URL('https://rocky.example/'), defaultAnalyticsFilters);
-		expect(url.search).toBe('?frame=analytics');
+		expect(url.pathname).toBe('/analytics');
+		expect(url.search).toBe('');
 		expect(analyticsFilterCount(defaultAnalyticsFilters)).toBe(0);
 		expect(analyticsFilterCount({ ...defaultAnalyticsFilters, course: 'CS-44001' })).toBe(1);
 	});

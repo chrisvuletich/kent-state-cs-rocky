@@ -19,30 +19,33 @@ streaming, and image-input behavior.
 
 ## URL and frame state
 
-Treat the URL as the only active navigation state:
+Treat the URL as the only active navigation state. Each screen has its own
+path under `src/routes/(app)/`, so each is loaded as its own bundle:
 
 ```text
-/?frame=dashboard
-/?frame=courses&course=3
-/?frame=chat&conversation=<conversation-id>
-/?frame=help&doc=<document-id>
-/?frame=analytics&range=24h&dimension=user
+/dashboard
+/courses/3
+/chat?conversation=<conversation-id>
+/help?doc=<document-id>
+/analytics?range=24h&dimension=user
 ```
 
-The `rocky_current_frame` cookie is only a short-lived fallback for a visit to
-`/` without `frame`. Do not add another active-frame copy in a Svelte store or
-browser storage.
+`/` is only an entry point. It redirects to the page the person was last on
+(the short-lived `rocky_current_frame` cookie), or to the role's starting page
+after sign-in. Links of the older `/?frame=courses&course=3` form redirect to
+the matching path, so bookmarks keep working; do not write new links that way.
+Do not add another active-frame copy in a Svelte store or browser storage.
 
 Use these sources of truth:
 
 - `src/lib/types/frame.ts`: frame names, labels, and role-visible frame lists.
-- `src/lib/navigation/frameRegistry.ts`: frame components and document titles.
+- `src/routes/(app)/<frame>/+page.svelte`: the component each screen renders.
+- `src/lib/navigation/frameTitles.ts`: document titles.
+- `src/routes/(app)/+layout.server.ts`: sign-in and role checks for every screen.
 - `src/lib/navigation/appRoute.ts`: URL construction, query ownership, parsing,
   and safe frame resolution.
-- `src/routes/+layout.server.ts`: server-side validation, remembered-frame
-  fallback, and the initial rendered frame.
-- `src/routes/+page.svelte`: renders the component selected by the resolved
-  frame.
+- `src/routes/+page.server.ts`: the `/` redirect, including older `?frame=`
+  links.
 
 Use `appHref()` for links and `buildAppUrl()` when an action must finish before
 navigating. Prefer real links for navigation so reload, copy/paste, browser
@@ -57,8 +60,8 @@ must not leak another frame's selection or filters.
 3. Put it in the correct role lists in that file. This controls navigation and
    initial frame resolution, but backend authorization is still required for
    protected data.
-4. Register the component and page title in
-   `src/lib/navigation/frameRegistry.ts`.
+4. Add `src/routes/(app)/<name>/+page.svelte` that renders the view, and its
+   page title in `src/lib/navigation/frameTitles.ts`.
 5. Add its icon to `frameIcons` in `src/lib/components/Sidebar.svelte`.
 6. Add only its owned URL parameters to `appFrameQueryKeys`.
 7. Add a canonical-navigation assertion to the existing navigation browser

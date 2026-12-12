@@ -100,7 +100,7 @@ class DialogAccessibilityE2ETests(FrontendBrowserTestCase):
 
         self.driver.get(f"{BASE_URL}/?course=1&frame=courses")
         self._assert_title("Courses")
-        self._click_element(By.XPATH, "//button[normalize-space()='Edit Roster']")
+        self._click_element(By.XPATH, "//button[normalize-space()='Roster']")
         add_email_button = self.wait.until(
             EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Add Email']"))
         )
@@ -179,6 +179,9 @@ class DialogAccessibilityE2ETests(FrontendBrowserTestCase):
     def test_dashboard_and_account_disclosures_manage_focus(self):
         self._login_as_preview_role("student")
         self._set_viewport("desktop")
+        # Students land in chat, so open the dashboard explicitly.
+        self.driver.get(f"{BASE_URL}/?frame=dashboard")
+        self._assert_title("Dashboard")
 
         view_button = self.wait.until(
             EC.element_to_be_clickable((By.CSS_SELECTOR, "button[aria-controls='dashboard-view-menu']"))

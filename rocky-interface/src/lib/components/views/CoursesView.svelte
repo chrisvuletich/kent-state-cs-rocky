@@ -25,7 +25,7 @@
 	import { fetchCourseDetails, fetchCourseGroups, fetchCourses } from '$lib/api/content';
 	import { fetchUsersForViews } from '$lib/api/users';
 	import { parseCanvasRosterEmails } from '$lib/courses/canvasRoster';
-	import { appHref, parseCourseId } from '$lib/navigation/appRoute';
+	import { appHref, courseParamFromPathname, parseCourseId } from '$lib/navigation/appRoute';
 	import { focusScope } from '$lib/actions/focusScope';
 	import { handleTabListKeydown } from '$lib/accessibility/tabs';
 	import ViewShell from '$lib/components/ViewShell.svelte';
@@ -36,6 +36,8 @@
 	import StudentGroups from '$lib/components/StudentGroups.svelte';
 	import CourseEditorCard from '$lib/components/cards/CourseEditorCard.svelte';
 	import CourseKeySlotCard from '$lib/components/cards/CourseKeySlotCard.svelte';
+	import Badge from '$lib/components/ui/Badge.svelte';
+	import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
 	import {
 		COURSE_EDITOR_DEFAULT_COLOR,
 		COURSE_EDITOR_SEMESTER_YEAR_MAX,
@@ -146,6 +148,9 @@
 	let selectedInstructorGroupId = '';
 	let rosterEntries: RosterEntry[] = [];
 	let searchQuery = '';
+	let removeMemberTarget: { id: string; name: string } | null = null;
+	let removeMemberOpen = false;
+	let removeMemberPending = false;
 	let rosterSortDirection: 'ascending' | 'descending' = 'ascending';
 	let showAddEmailPopup = false;
 	let newMemberEmail = '';
@@ -351,7 +356,7 @@
 			return 'Instructor';
 		}
 		if (entry.isTeacherAssistant) {
-			return 'Teacher Assistant';
+			return 'Teaching assistant';
 		}
 		return 'Student';
 	}
@@ -425,7 +430,7 @@
 			return 'Groups';
 		}
 		if (tab === 'edit-roster') {
-			return 'Edit Roster';
+			return 'Roster';
 		}
 		if (tab === 'course-settings') {
 			return 'Course Settings';
@@ -758,7 +763,7 @@
 	});
 
 	$: visibleCourses = baseVisibleCourses;
-	$: requestedCourseParam = $page.url.searchParams.get('course');
+	$: requestedCourseParam = courseParamFromPathname($page.url.pathname);
 	$: requestedCourseId = parseCourseId(requestedCourseParam);
 	$: selectedCourse =
 		requestedCourseParam === null
@@ -1210,6 +1215,22 @@
 			if (revision === courseApiKeysRevision && selectedCourse?.id === courseId) {
 				courseApiKeysLoading = false;
 			}
+		}
+	}
+
+	function askToRemoveMember(id: string, name: string) {
+		removeMemberTarget = { id, name };
+		removeMemberOpen = true;
+	}
+
+	async function confirmRemoveMember() {
+		if (!removeMemberTarget) return;
+		removeMemberPending = true;
+		try {
+			await removeMember(removeMemberTarget.id);
+		} finally {
+			removeMemberPending = false;
+			removeMemberOpen = false;
 		}
 	}
 
@@ -1888,7 +1909,12 @@
 		>
 			<div class="section-header course-header">
 				<div>
-					<h2>{selectedCourse.name}</h2>
+					<div class="course-header-title">
+						<h2>{selectedCourse.name}</h2>
+						{#if isSelectedCourseClosed}
+							<Badge tone="warning">Closed</Badge>
+						{/if}
+					</div>
 					<p class="section-text">
 						{[selectedCourse.code?.trim(), selectedCourse.semester, selectedCourse.instructor]
 							.filter((value) => value && value.length > 0)
@@ -2260,21 +2286,30 @@
 					<div class="section-content">
 						<div class="course-people-actions">
 							<input
-								type="text"
-								placeholder="Search users"
+								type="search"
+								placeholder="Search people"
 								bind:value={searchQuery}
-								class="view-btn"
+								class="text-input course-people-search"
 								aria-label="Search course roster"
 							/>
-							<button type="button" class="view-btn" onclick={openAddEmailPopup}>Add Email</button>
-							<button
-								type="button"
-								class="view-btn"
-								onclick={triggerCsvImportPicker}
-								disabled={importCsvPending}
-							>
-								{importCsvPending ? 'Importing…' : 'Import Canvas CSV'}
-							</button>
+							<p class="course-people-count" aria-live="polite">
+								{filteredMembers.length === 1 ? '1 person' : `${filteredMembers.length} people`}
+							</p>
+							{#if !isSelectedCourseClosed}
+								<button
+									type="button"
+									class="rk-button rk-button--secondary rk-button--md"
+									onclick={triggerCsvImportPicker}
+									disabled={importCsvPending}
+								>
+									{importCsvPending ? 'Importing…' : 'Import Canvas CSV'}
+								</button>
+								<button
+									type="button"
+									class="rk-button rk-button--primary rk-button--md"
+									onclick={openAddEmailPopup}>Add Email</button
+								>
+							{/if}
 							<input
 								class="course-hidden-input"
 								type="file"
@@ -2290,9 +2325,8 @@
 							<table class="data-table course-people-table">
 								<colgroup>
 									<col />
-									<col />
-									<col />
-									<col />
+									<col class="course-table-role-col" />
+									<col class="course-table-keys-col" />
 									<col class="course-table-actions-col" />
 								</colgroup>
 								<thead>
@@ -2308,9 +2342,8 @@
 												Name {rosterSortDirection === 'ascending' ? '▲' : '▼'}
 											</button>
 										</th>
-										<th>Email</th>
 										<th>Role</th>
-										<th>Keys</th>
+										<th>Key limit</th>
 										<th class="table-actions-head">Actions</th>
 									</tr>
 								</thead>
@@ -2318,14 +2351,25 @@
 									{#if filteredMembers.length}
 										{#each sortedMembers as member}
 											{@const memberIdentifier = getMemberIdentifier(member)}
+											{@const memberName = member.isInstructor
+												? selectedCourse.instructor || 'Unknown Instructor'
+												: getMemberDisplayName(member)}
 											<tr>
-												<td
-													>{member.isInstructor
-														? selectedCourse.instructor || 'Unknown Instructor'
-														: getMemberDisplayName(member)}</td
-												>
-												<td>{member.email}</td>
-												<td>{getRosterRole(member)}</td>
+												<td>
+													<span class="course-person">
+														<span class="course-person-name">{memberName}</span>
+														{#if member.email && member.email !== memberName}
+															<span class="course-person-email">{member.email}</span>
+														{/if}
+													</span>
+												</td>
+												<td>
+													<Badge
+														tone={member.isInstructor || member.isTeacherAssistant
+															? 'info'
+															: 'neutral'}>{getRosterRole(member)}</Badge
+													>
+												</td>
 												<td>
 													{#if member.isInstructor}
 														{#if isCurrentUserAdmin}
@@ -2403,18 +2447,18 @@
 													{/if}
 												</td>
 												<td class="table-actions-cell">
-													{#if member.isInstructor}
-														<span class="section-text">Root instructor</span>
-													{:else if member.isTeacherAssistant}
-														<span class="section-text">Teacher assistant</span>
+													{#if member.isInstructor || member.isTeacherAssistant}
+														<span class="section-text">Course staff</span>
 													{:else if canEditPeopleAndGroups}
 														{#if isSelectedCourseClosed}
 															<span class="section-text">Read-only</span>
 														{:else}
 															<button
 																type="button"
-																class="list-go-btn"
-																onclick={() => removeMember(memberIdentifier)}>Remove</button
+																class="rk-button rk-button--danger-quiet rk-button--sm"
+																aria-label={`Remove ${memberName}`}
+																onclick={() => askToRemoveMember(memberIdentifier, memberName)}
+																>Remove</button
 															>
 														{/if}
 													{:else}
@@ -2425,7 +2469,11 @@
 										{/each}
 									{:else}
 										<tr>
-											<td colspan="5">No members in this course yet.</td>
+											<td colspan="4"
+												>{searchQuery.trim()
+													? 'No one matches that search.'
+													: 'No members in this course yet.'}</td
+											>
 										</tr>
 									{/if}
 								</tbody>
@@ -2497,6 +2545,17 @@
 			</div>
 		</section>
 	{/if}
+	<ConfirmDialog
+		bind:open={removeMemberOpen}
+		title={`Remove ${removeMemberTarget?.name ?? 'this person'} from ${selectedCourse?.name ?? 'this course'}?`}
+		confirmLabel="Remove"
+		destructive
+		busy={removeMemberPending}
+		onconfirm={confirmRemoveMember}
+	>
+		Their keys for this course stop working straight away. You can add them back later.
+	</ConfirmDialog>
+
 	{#if groupSettingsTarget}
 		<GroupSettingsDialog
 			group={groupSettingsTarget.group}

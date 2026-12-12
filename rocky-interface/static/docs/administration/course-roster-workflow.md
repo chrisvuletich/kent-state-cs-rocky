@@ -6,15 +6,15 @@ After creating a course, use the roster tools to add students individually or im
 
 ## 1. Open your course roster
 
-Open **Courses**, select your course, then choose **Edit Roster**.
+Open **Courses**, select your course, then choose **Roster**.
 
-![The Edit Roster tab in the current course workspace](/class_doc_1.png)
+![The Roster tab in the current course workspace](/class_doc_1.png)
 
 ## 2. Add a student manually
 
-On the Edit Roster tab, click **Add Email**.
+On the Roster tab, click **Add Email**.
 
-![The Add Email and Import Canvas CSV controls on the current Edit Roster page](/class_doc_2.png)
+![The Add Email and Import Canvas CSV controls on the current Roster page](/class_doc_2.png)
 
 ## 3. Enter the student’s email
 
@@ -49,7 +49,7 @@ missing Email columns, malformed CSV, and student rows with missing or invalid
 emails show an error without importing any students. Correct the file and
 select it again to retry.
 
-![The current Edit Roster page with the Import Canvas CSV control above the roster](/class_doc_2.png)
+![The current Roster page with the Import Canvas CSV control above the roster](/class_doc_2.png)
 
 ## 5. Set student key allowances
 

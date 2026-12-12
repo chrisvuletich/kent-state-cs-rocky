@@ -16,7 +16,7 @@
 }
 
 .header {
-	text-align: center;
+	text-align: left;
 }
 
 .header p {
@@ -160,6 +160,11 @@
 
 .healthy {
 	color: var(--color-text-success);
+	font-weight: 600;
+}
+
+.status-pending {
+	color: var(--rk-text-muted);
 	font-weight: 600;
 }
 

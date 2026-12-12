@@ -558,6 +558,9 @@ class FrontendBrowserTestCase(unittest.TestCase):
         *,
         allowed_message_fragments: tuple[str, ...] = (),
     ):
+        # The browser suite starts no model service. Students land in chat, which asks
+        # that service what it supports, so that one failed request is expected here.
+        allowed_message_fragments = (*allowed_message_fragments, "/api/chat/capabilities")
         entries = self._read_browser_console()
         errors = [
             entry.get("message", "")
@@ -583,8 +586,12 @@ class FrontendBrowserTestCase(unittest.TestCase):
 
     def _wait_for_post_login_navigation(self):
         try:
-            self.wait.until(EC.url_matches(rf"^{BASE_URL}/(?:\?.*)?$"))
-            self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".view-title h1")))
+            # Signing in lands on a screen's own path, such as /chat or /dashboard.
+            self.wait.until(EC.url_matches(rf"^{BASE_URL}/(?!login)[a-z-]+(?:[/?].*)?$"))
+            # Students land in chat, which has no page heading; everyone else lands on a titled view.
+            self.wait.until(
+                EC.visibility_of_element_located((By.CSS_SELECTOR, ".view-title h1, .chat-layout"))
+            )
             self.wait.until(
                 EC.presence_of_element_located(
                     (By.CSS_SELECTOR, "[data-rocky-app-ready='true']")
@@ -609,6 +616,16 @@ class FrontendBrowserTestCase(unittest.TestCase):
 
     def _click_sidebar_destination(self, label: str):
         """Click the visible sidebar link or disclosure with the given label."""
+
+        if label == "Account":
+            # Account sits in the account menu at the foot of the sidebar.
+            menu_button = self.wait.until(
+                EC.element_to_be_clickable(
+                    (By.CSS_SELECTOR, "button[aria-controls='rocky-account-menu']")
+                )
+            )
+            if menu_button.get_attribute("aria-expanded") != "true":
+                menu_button.click()
 
         def visible_destination(driver):
             elements = driver.find_elements(

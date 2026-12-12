@@ -86,9 +86,9 @@ responses to additional application logs unless the assignment requires it.
 
 You're now ready to explore the Rocky API in more detail.
 
-- Browse the [API Reference](/?frame=help&doc=reference).
-- Experiment with the [Python](/?frame=help&doc=python) and
-  [JavaScript](/?frame=help&doc=javascript) examples.
-- Try the [Streaming](/?frame=help&doc=streaming) and
-  [Image Input](/?frame=help&doc=image-input) examples.
+- Browse the [API Reference](/help?doc=reference).
+- Experiment with the [Python](/help?doc=python) and
+  [JavaScript](/help?doc=javascript) examples.
+- Try the [Streaming](/help?doc=streaming) and
+  [Image Input](/help?doc=image-input) examples.
 - Start building your own Rocky integrations.

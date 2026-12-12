@@ -66,6 +66,6 @@ regenerated or removed key immediately lose access.
 
 Once you have generated your API key, you're ready to make your first request to the Rocky API.
 
-- Read the [Python Example](/?frame=help&doc=python).
-- Read the [JavaScript Example](/?frame=help&doc=javascript).
-- Explore the [API Reference](/?frame=help&doc=reference).
+- Read the [Python Example](/help?doc=python).
+- Read the [JavaScript Example](/help?doc=javascript).
+- Explore the [API Reference](/help?doc=reference).

@@ -29,7 +29,9 @@ describe('CSS ownership and foundation policy', () => {
 		['.view-btn', 'components/modules/view-controls.css'],
 		['.course-composer-layer', 'components/modules/course-composer.css'],
 		['.popup-backdrop', 'components/modules/popup.css'],
-		['.course-color-picker', 'components/modules/course-color-picker.css']
+		['.course-color-picker', 'components/modules/course-color-picker.css'],
+		['.rk-button', 'components/modules/ui.css'],
+		['.rk-table', 'components/modules/ui.css']
 	])('keeps %s in one canonical stylesheet', (selector, owner) => {
 		expect(ownersOf(selector)).toEqual([owner]);
 	});

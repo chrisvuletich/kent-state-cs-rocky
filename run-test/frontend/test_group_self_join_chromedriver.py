@@ -165,7 +165,7 @@ class GroupSelfJoinE2ETests(FrontendBrowserTestCase):
         self._open_course_as("instructor.local@kent.edu", "Groups")
         self.assertEqual(len(self.driver.find_elements(By.XPATH, "//button[@role='tab' and normalize-space()='Groups']")), 1)
         self.assertFalse(self.driver.find_elements(By.XPATH, "//button[@role='tab' and normalize-space()='Edit Groups']"))
-        self.assertIn("frame=courses", self.driver.current_url)
+        self.assertIn("/courses/", self.driver.current_url)
         self.assertFalse(self.driver.find_elements(By.CSS_SELECTOR, ".manage-groups input[type='search']"))
         groups = self._request("/courses/1")["data"]["groups"]
         self.assertEqual(len(self.driver.find_elements(By.CSS_SELECTOR, ".group-list > li")), len(groups))

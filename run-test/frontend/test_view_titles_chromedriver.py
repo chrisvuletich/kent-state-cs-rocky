@@ -15,6 +15,9 @@ class ViewTitleE2ETests(FrontendBrowserTestCase):
     def _query_value(self, name: str) -> str | None:
         return parse_qs(urlparse(self.driver.current_url).query).get(name, [None])[0]
 
+    def _path(self) -> str:
+        return urlparse(self.driver.current_url).path
+
     def test_each_view_displays_expected_title(self):
         self._login_as_preview_role("admin")
 
@@ -73,8 +76,8 @@ class ViewTitleE2ETests(FrontendBrowserTestCase):
             ),
             message="Expected the linked course workspace.",
         )
-        self.assertEqual(self._query_value("frame"), "courses")
-        self.assertIsNotNone(self._query_value("course"))
+        self.assertRegex(self._path(), r"^/courses/\d+$")
+        self.assertIsNone(self._query_value("frame"))
         course_url = self.driver.current_url
 
         self.driver.refresh()
@@ -91,7 +94,7 @@ class ViewTitleE2ETests(FrontendBrowserTestCase):
 
         self._click_sidebar_destination("Dashboard")
         self._assert_title("Dashboard")
-        self.assertEqual(self._query_value("frame"), "dashboard")
+        self.assertEqual(self._path(), "/dashboard")
 
         self.driver.back()
         self.wait.until(lambda driver: driver.current_url == course_url)
@@ -103,7 +106,7 @@ class ViewTitleE2ETests(FrontendBrowserTestCase):
         self._login_as_preview_role("student")
         self.driver.get(f"{BASE_URL}/?frame=audit")
         self._assert_title("Dashboard")
-        self.assertEqual(self._query_value("frame"), "dashboard")
+        self.assertEqual(self._path(), "/dashboard")
 
         self.driver.get(f"{BASE_URL}/?course=999999999&frame=courses")
         self._assert_title("Courses")
@@ -119,7 +122,7 @@ class ViewTitleE2ETests(FrontendBrowserTestCase):
         self._click_sidebar_destination("Admin Panel")
         self._click_element(By.XPATH, "//a[normalize-space()='View All Logs']")
         self._assert_title("Audit Logs")
-        self.assertEqual(self._query_value("frame"), "audit")
+        self.assertEqual(self._path(), "/audit")
 
         self._click_sidebar_destination("Help")
         self._assert_title("Help Center")
@@ -129,14 +132,16 @@ class ViewTitleE2ETests(FrontendBrowserTestCase):
             "[.//p[normalize-space()='Ready to go?']]",
         )
         self._assert_title("Dashboard")
-        self.assertEqual(self._query_value("frame"), "dashboard")
+        self.assertEqual(self._path(), "/dashboard")
 
         self._login_as_preview_role("student")
         self._click_sidebar_destination("Account")
         self._assert_title("Account Profile")
-        self.wait.until(lambda _driver: self._query_value("frame") == "account")
+        self.wait.until(lambda _driver: self._path() == "/account")
+        # "/" returns to the page the person was last on.
         self.driver.get(f"{BASE_URL}/")
         self._assert_title("Account Profile")
+        self.assertEqual(self._path(), "/account")
         self.assertIsNone(self._query_value("frame"))
         account_course = self.wait.until(
             EC.element_to_be_clickable((By.CSS_SELECTOR, "a.account-course-row")),
@@ -144,8 +149,8 @@ class ViewTitleE2ETests(FrontendBrowserTestCase):
         )
         account_course.click()
         self._assert_title("Courses")
-        self.assertEqual(self._query_value("frame"), "courses")
-        self.assertIsNotNone(self._query_value("course"))
+        self.assertRegex(self._path(), r"^/courses/\d+$")
+        self.assertIsNone(self._query_value("frame"))
 
 
 if __name__ == "__main__":

@@ -40,7 +40,9 @@
 
 	function formatActivityTime(timestamp: string): string {
 		const date = new Date(timestamp);
-		return Number.isNaN(date.getTime()) ? timestamp : date.toLocaleString();
+		return Number.isNaN(date.getTime())
+			? timestamp
+			: date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 	}
 
 	let statsError = '';
@@ -225,7 +227,11 @@
 				{#each services as service}
 					<div class="status-row">
 						<span>{service.name}</span>
-						<span class:healthy={service.ok} class:unhealthy={!service.ok}>{service.status}</span>
+						<span
+							class:healthy={service.ok}
+							class:unhealthy={!service.ok && service.status !== 'Checking…'}
+							class:status-pending={service.status === 'Checking…'}>{service.status}</span
+						>
 					</div>
 				{/each}
 				{#if healthError}<div class="admin-panel-error" role="alert">

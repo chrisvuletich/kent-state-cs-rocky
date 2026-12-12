@@ -1,0 +1,61 @@
+/* Developer reference page for the shared components (/ui-preview). */
+.ui-preview {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-3xl);
+	min-height: 100dvh;
+	padding: var(--space-4xl) clamp(16px, 4vw, 56px);
+	background: var(--rk-ground);
+	color: var(--rk-text);
+	font-size: var(--rk-text-md);
+}
+
+.ui-preview h1 {
+	font-size: var(--rk-text-2xl);
+	font-weight: var(--font-weight-semibold);
+}
+
+.ui-preview h2 {
+	font-size: var(--rk-text-xl);
+	font-weight: var(--font-weight-semibold);
+}
+
+.ui-preview p {
+	color: var(--rk-text-muted);
+}
+
+.ui-preview__header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-end;
+	justify-content: space-between;
+	gap: var(--space-lg);
+}
+
+.ui-preview__section {
+	display: flex;
+	flex-direction: column;
+	gap: var(--space-lg);
+	max-width: 960px;
+}
+
+.ui-preview__row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px;
+}
+
+.ui-preview__grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+	gap: var(--space-xl);
+	align-items: start;
+}
+
+.ui-preview__card {
+	padding: var(--space-xl);
+	border: 1px solid var(--rk-border);
+	border-radius: var(--rk-radius-card);
+	background: var(--rk-surface);
+}

@@ -16,8 +16,9 @@
 }
 
 .chat-layout {
-	--chat-navy: #002664;
-	--chat-navy-hover: #073a7c;
+	--chat-navy: var(--rk-brand);
+	--chat-navy-hover: var(--rk-brand-hover);
+	--chat-on-navy: var(--rk-on-brand);
 	--chat-gold: var(--color-highlight-gold);
 	--chat-border: var(--color-gray-200);
 	--chat-muted: var(--color-text-secondary);
@@ -142,7 +143,7 @@
 	border: 1px solid var(--chat-navy);
 	border-radius: var(--radius-md);
 	background: var(--chat-navy);
-	color: #fff;
+	color: var(--chat-on-navy);
 	font-size: var(--font-size-sm);
 	font-weight: var(--font-weight-bold);
 }
@@ -272,7 +273,7 @@
 	display: flex;
 	align-items: flex-start;
 	gap: var(--space-sm);
-	color: #b42318;
+	color: var(--rk-danger);
 }
 
 .chat-history-error span {
@@ -283,7 +284,7 @@
 .chat-history-error button {
 	min-height: 30px;
 	padding: 0 var(--space-sm);
-	border: 1px solid color-mix(in srgb, #b42318 30%, var(--color-gray-300));
+	border: 1px solid color-mix(in srgb, var(--rk-danger) 30%, var(--color-gray-300));
 	border-radius: var(--radius-sm);
 	background: var(--color-bg-primary);
 	color: inherit;
@@ -568,7 +569,7 @@
 }
 
 .chat-message-failed .chat-user-bubble {
-	border-color: color-mix(in srgb, #b42318 35%, var(--color-gray-300));
+	border-color: color-mix(in srgb, var(--rk-danger) 35%, var(--color-gray-300));
 	background: color-mix(in srgb, #fef3f2 70%, var(--color-bg-primary));
 }
 
@@ -598,7 +599,7 @@
 }
 
 .chat-message-state {
-	color: #b42318;
+	color: var(--rk-danger);
 	font-size: 0.68rem;
 	font-weight: var(--font-weight-semibold);
 }
@@ -647,13 +648,6 @@
 	min-height: 28px;
 	align-items: center;
 	margin-top: var(--space-sm);
-	opacity: 0;
-	transition: opacity var(--transition-base);
-}
-
-.chat-message-assistant:hover .chat-message-actions,
-.chat-message-assistant:focus-within .chat-message-actions {
-	opacity: 1;
 }
 
 .chat-message-actions button {
@@ -770,6 +764,15 @@
 	font-size: var(--font-size-xs);
 }
 
+/* Wide equations scroll inside the message rather than stretching the page. */
+.chat-markdown .katex-display {
+	max-width: 100%;
+	margin: 0.9em 0;
+	padding: 2px 0;
+	overflow-x: auto;
+	overflow-y: hidden;
+}
+
 .chat-markdown table {
 	display: block;
 	max-width: 100%;
@@ -830,10 +833,10 @@
 	gap: var(--space-sm);
 	margin-bottom: var(--space-sm);
 	padding: 10px var(--space-md);
-	border: 1px solid color-mix(in srgb, #b42318 30%, var(--color-gray-300));
+	border: 1px solid color-mix(in srgb, var(--rk-danger) 30%, var(--color-gray-300));
 	border-radius: var(--radius-md);
 	background: color-mix(in srgb, #fef3f2 72%, var(--color-bg-primary));
-	color: #8d2218;
+	color: var(--rk-danger);
 	font-size: var(--font-size-sm);
 }
 
@@ -849,7 +852,7 @@
 .chat-error-notice button {
 	min-height: 30px;
 	padding: 0 var(--space-sm);
-	border: 1px solid color-mix(in srgb, #b42318 30%, var(--color-gray-300));
+	border: 1px solid color-mix(in srgb, var(--rk-danger) 30%, var(--color-gray-300));
 	border-radius: var(--radius-sm);
 	background: var(--color-bg-primary);
 	color: inherit;
@@ -1049,7 +1052,7 @@
 	border: 0;
 	border-radius: 50%;
 	background: var(--chat-navy);
-	color: #fff;
+	color: var(--chat-on-navy);
 }
 
 .chat-composer-footer button:hover:not(:disabled) {
@@ -1057,11 +1060,12 @@
 }
 
 .chat-composer-footer button.chat-stop-button {
-	background: #b42318;
+	background: var(--rk-danger-solid);
+	color: var(--rk-on-danger);
 }
 
 .chat-composer-footer button.chat-stop-button:hover {
-	background: #912018;
+	background: var(--rk-danger-solid-hover);
 }
 
 .chat-composer-footer button:disabled {
@@ -1275,11 +1279,6 @@
 	.chat-message-streaming .chat-markdown::after {
 		animation: none;
 	}
-}
-
-:root[data-theme='dark'] .chat-layout {
-	--chat-navy: #8fc3ff;
-	--chat-navy-hover: #6caeff;
 }
 
 :root[data-theme='dark'] .chat-header-copy > p {

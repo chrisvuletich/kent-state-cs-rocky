@@ -177,6 +177,13 @@
 
 	async function updateStatus(user: ListedUser, isActive: boolean): Promise<void> {
 		if (isCurrentUser(user) && !isActive) return;
+		if (
+			!isActive &&
+			!confirm(
+				`Deactivate ${user.displayName}? They will not be able to sign in until reactivated.`
+			)
+		)
+			return;
 		isSaving = true;
 		error = null;
 		message = null;

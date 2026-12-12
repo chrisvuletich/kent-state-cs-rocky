@@ -70,7 +70,7 @@ class AdminManagementE2ETests(FrontendBrowserTestCase):
         self._wait_for_post_login_navigation()
         self.driver.get(f"{BASE_URL}/?frame=courses&course=1")
         self._assert_title("Courses")
-        self._click_element(By.XPATH, "//button[normalize-space()='Edit Roster']")
+        self._click_element(By.XPATH, "//button[normalize-space()='Roster']")
 
     def test_canvas_roster_import_uses_emails_and_can_retry_invalid_files(self):
         self._open_roster_as("admin.local@kent.edu")
@@ -118,7 +118,7 @@ class AdminManagementE2ETests(FrontendBrowserTestCase):
             ))
             self.assertIn("Excluded 1 admin account", self.driver.find_element(By.CSS_SELECTOR, ".feedback-success").text)
             self.wait.until(EC.visibility_of_element_located(
-                (By.XPATH, "//table[contains(@class,'course-people-table')]//tr[.//td[normalize-space()='canvas.new@kent.edu']]")
+                (By.XPATH, "//table[contains(@class,'course-people-table')]//tr[.//td//span[normalize-space()='canvas.new@kent.edu']]")
             ))
             after = saved_members()
             emails = [member["email"] for member in after]

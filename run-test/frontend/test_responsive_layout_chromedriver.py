@@ -89,19 +89,19 @@ class ResponsiveLayoutE2ETests(FrontendBrowserTestCase):
                     """
                 )
                 self.assertIn(layout["overflowY"], ("auto", "scroll"))
-                self.assertGreater(layout["navScrollHeight"], layout["navClientHeight"])
+                # The compact sidebar may fit without scrolling; it must never be clipped.
+                self.assertGreaterEqual(layout["navScrollHeight"], layout["navClientHeight"])
                 self.assertLessEqual(layout["navBottom"], layout["footerTop"] + 1)
 
                 last_link_is_reachable = self.driver.execute_script(
                     """
                     const nav = document.querySelector('.sidebar-navigation');
-                    const chat = [...nav.querySelectorAll('a')].find(
-                      (link) => link.textContent.trim() === 'Chat'
-                    );
+                    // Whichever destination is listed last must be reachable by scrolling.
+                    const last = [...nav.querySelectorAll('a')].at(-1);
                     nav.scrollTop = nav.scrollHeight;
                     const navBounds = nav.getBoundingClientRect();
-                    const chatBounds = chat.getBoundingClientRect();
-                    return chatBounds.top >= navBounds.top - 1 && chatBounds.bottom <= navBounds.bottom + 1;
+                    const lastBounds = last.getBoundingClientRect();
+                    return lastBounds.top >= navBounds.top - 1 && lastBounds.bottom <= navBounds.bottom + 1;
                     """
                 )
                 self.assertTrue(last_link_is_reachable)

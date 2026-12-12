@@ -278,7 +278,7 @@
 			{/if}
 		</div>
 		<div class="form-group">
-			<span id={`${idPrefix}-ta-label`} class="form-label">Teacher Assistant</span>
+			<span id={`${idPrefix}-ta-label`} class="form-label">Teaching assistant</span>
 			{#if readOnly}
 				<div class="text-input course-locked-field">
 					{#if normalizedTaIds.length === 0}

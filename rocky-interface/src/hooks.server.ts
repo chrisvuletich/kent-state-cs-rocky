@@ -2,6 +2,7 @@ import { redirect } from '@sveltejs/kit';
 import type { Handle } from '@sveltejs/kit/hooks';
 import { getUserByEmail, SESSION_COOKIE_NAME, SESSION_COOKIE_OPTIONS } from '$lib/server/mockAuth';
 import { getDefaultUserSettings } from '$lib/settings/userSettings';
+import { frameFromPathname } from '$lib/navigation/appRoute';
 import { framesForRole, type FrameName } from '$lib/types/frame';
 import { readSessionEmail } from '$lib/server/sessionAuth';
 import { parseThemeCookie, themeCookieName } from '$lib/server/themePreferenceCookie';
@@ -21,10 +22,20 @@ function isPathAllowedForDeactivated(pathname: string): boolean {
 	return false;
 }
 
-function readInitialFrameFromCookie(rawValue: string | undefined, isAdmin: boolean): FrameName {
+// Students come to Rocky to ask questions, so a student with no remembered page
+// starts in chat. Instructors and administrators start on the dashboard.
+function defaultFrameForRole(role: string | undefined): FrameName {
+	return role === 'student' ? 'chat' : 'dashboard';
+}
+
+function readInitialFrameFromCookie(
+	rawValue: string | undefined,
+	isAdmin: boolean,
+	role: string | undefined
+): FrameName {
 	const allowedFrames = framesForRole(isAdmin);
 	if (!rawValue) {
-		return 'dashboard';
+		return defaultFrameForRole(role);
 	}
 
 	const value = rawValue.trim().toLowerCase();
@@ -32,11 +43,16 @@ function readInitialFrameFromCookie(rawValue: string | undefined, isAdmin: boole
 		return value as FrameName;
 	}
 
-	return 'dashboard';
+	return defaultFrameForRole(role);
+}
+
+// The signed-in screens: "/" and each screen's own path, such as /chat or /courses/42.
+function isAppPath(pathname: string): boolean {
+	return pathname === '/' || frameFromPathname(pathname) !== null;
 }
 
 function isRootActionRequest(pathname: string, method: string): boolean {
-	return pathname === '/' && MUTATING_METHODS.has(method.toUpperCase());
+	return isAppPath(pathname) && MUTATING_METHODS.has(method.toUpperCase());
 }
 
 export const handle: Handle = async ({ event, resolve }) => {
@@ -60,10 +76,11 @@ export const handle: Handle = async ({ event, resolve }) => {
 	event.locals.userSettings = getDefaultUserSettings();
 	event.locals.initialFrame = readInitialFrameFromCookie(
 		event.cookies.get(FRAME_COOKIE_NAME),
-		currentUser?.isAdmin ?? false
+		currentUser?.isAdmin ?? false,
+		currentUser?.role
 	);
 
-	const isRootPath = event.url.pathname === '/';
+	const isRootPath = isAppPath(event.url.pathname);
 	const isRootAction = isRootActionRequest(event.url.pathname, event.request.method);
 
 	if ((isRootPath || isRootAction) && !currentUser) {

@@ -95,11 +95,86 @@
 	--transition-slow: 0.2s;
 
 	/* --------- SIZES --------- */
-	--size-topbar-height: 80px;
-	--size-sidebar-width: 240px;
+	/* The top bar exists only on small screens; see the media query at the end. */
+	--size-topbar-height: 0px;
+	--size-sidebar-width: 264px;
 
 	/* --------- THEME-AWARE ICON FILTERS --------- */
 	--brand-logo-filter: none;
+
+	/* --------- REDESIGN FOUNDATION (--rk-*) ---------
+	   The shared components in src/lib/components/ui use only these tokens.
+	   Every colour here has a dark value below. Older tokens above stay until
+	   each screen has moved over. */
+	--rk-ground: #f6f7f9;
+	--rk-surface: #ffffff;
+	--rk-sunken: #eef1f5;
+	--rk-border: #dce1e8;
+	--rk-border-control: #c3cad5;
+	--rk-text: #131a26;
+	--rk-text-muted: #4b5565;
+	--rk-text-disabled: #5f6b7c;
+	--rk-brand: #003976;
+	--rk-brand-hover: #002a57;
+	--rk-on-brand: #ffffff;
+	--rk-brand-tint: #e8eff8;
+	--rk-link: #0b5cad;
+	--rk-gold: #ffb81c;
+	--rk-on-gold: #002a57;
+	--rk-focus: #0b5cad;
+	--rk-row-hover: #f6f7f9;
+	--rk-row-selected: #e8eff8;
+	--rk-success: #17663a;
+	--rk-success-bg: #e3f3e8;
+	--rk-warning: #7a4d00;
+	--rk-warning-bg: #fbefd5;
+	--rk-danger: #b42318;
+	--rk-danger-bg: #fde8e6;
+	--rk-danger-solid: #b42318;
+	--rk-danger-solid-hover: #912018;
+	--rk-on-danger: #ffffff;
+	--rk-toast-bg: #131a26;
+	--rk-toast-text: #ffffff;
+	--rk-toast-action: #ffb81c;
+	--rk-skeleton: #e3e7ed;
+	--rk-backdrop: rgba(19, 26, 38, 0.5);
+	--rk-code-comment: #5a6577;
+	--rk-code-keyword: #6d28d9;
+	--rk-code-string: #17663a;
+	--rk-code-number: #9a3412;
+	--rk-code-title: #0b5cad;
+	--rk-code-builtin: #0f5f6e;
+	--rk-sidebar-bg: #003976;
+	--rk-sidebar-border: transparent;
+	--rk-sidebar-text: #ffffff;
+	--rk-sidebar-text-soft: #dce6f2;
+	--rk-sidebar-muted: #b9cbe2;
+	--rk-sidebar-hover: #0f4480;
+	--rk-sidebar-active: #1a4f8c;
+	--rk-shadow-raised: 0 12px 32px rgba(19, 26, 38, 0.16);
+
+	/* One type scale. Nothing on the site goes below --rk-text-xs (12px). */
+	--rk-text-xs: 0.75rem;
+	--rk-text-sm: 0.8125rem;
+	--rk-text-md: 0.875rem;
+	--rk-text-lg: 1rem;
+	--rk-text-xl: 1.25rem;
+	--rk-text-2xl: 1.75rem;
+
+	/* Control heights: compact, standard, and touch. */
+	--rk-control-sm: 32px;
+	--rk-control-md: 40px;
+	--rk-control-lg: 44px;
+
+	--rk-radius-control: 8px;
+	--rk-radius-card: 14px;
+	--rk-radius-pill: 999px;
+
+	/* One stacking order for anything that floats. */
+	--rk-z-dropdown: 100;
+	--rk-z-drawer: 200;
+	--rk-z-dialog: 300;
+	--rk-z-toast: 400;
 }
 
 :root[data-theme='light'] {
@@ -129,4 +204,57 @@
 	--color-gray-300: #465062;
 	--color-gray-400: #647286;
 	--brand-logo-filter: invert(1) brightness(2);
+
+	--rk-ground: #0e131b;
+	--rk-surface: #161d28;
+	--rk-sunken: #1e2734;
+	--rk-border: #2f3b4d;
+	--rk-border-control: #3b4a60;
+	--rk-text: #e8ecf2;
+	--rk-text-muted: #a9b4c4;
+	--rk-text-disabled: #8f9bad;
+	--rk-brand: #8dbbf2;
+	--rk-brand-hover: #b7d4f7;
+	--rk-on-brand: #0b1a2e;
+	--rk-brand-tint: #1b2a40;
+	--rk-link: #8dbbf2;
+	--rk-gold: #ffb81c;
+	--rk-on-gold: #002a57;
+	--rk-focus: #8dbbf2;
+	--rk-row-hover: #1e2734;
+	--rk-row-selected: #1b2a40;
+	--rk-success: #8fdda9;
+	--rk-success-bg: #173a27;
+	--rk-warning: #f5c56b;
+	--rk-warning-bg: #43330f;
+	--rk-danger: #ffa79c;
+	--rk-danger-bg: #4a1d19;
+	--rk-danger-solid: #d9352a;
+	--rk-danger-solid-hover: #b42318;
+	--rk-on-danger: #ffffff;
+	--rk-toast-bg: #e8ecf2;
+	--rk-toast-text: #131a26;
+	--rk-toast-action: #003976;
+	--rk-skeleton: #263243;
+	--rk-backdrop: rgba(0, 0, 0, 0.6);
+	--rk-code-comment: #a3aebf;
+	--rk-code-keyword: #c4a7ff;
+	--rk-code-string: #8fd6a6;
+	--rk-code-number: #f5b97a;
+	--rk-code-title: #8dbbf2;
+	--rk-code-builtin: #7ad3e0;
+	--rk-sidebar-bg: #0a1a30;
+	--rk-sidebar-border: #2f3b4d;
+	--rk-sidebar-text: #ffffff;
+	--rk-sidebar-text-soft: #dce6f2;
+	--rk-sidebar-muted: #a9b4c4;
+	--rk-sidebar-hover: #14294a;
+	--rk-sidebar-active: #1e3a5f;
+	--rk-shadow-raised: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+@media (max-width: 768px) {
+	:root {
+		--size-topbar-height: 56px;
+	}
 }

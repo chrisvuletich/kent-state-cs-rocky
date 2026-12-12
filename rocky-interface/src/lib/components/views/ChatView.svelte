@@ -601,7 +601,8 @@
 				: null;
 			if (isMobile) historyCollapsed = true;
 			await tick();
-			messageList?.scrollToTop();
+			// Open on the most recent exchange, which is where the reader left off.
+			messageList?.scrollToBottom('auto');
 		} catch (error) {
 			if (error instanceof DOMException && error.name === 'AbortError') return;
 			errorMessage = error instanceof Error ? error.message : 'Unable to load conversation.';

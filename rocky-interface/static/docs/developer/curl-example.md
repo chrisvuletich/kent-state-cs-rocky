@@ -71,7 +71,7 @@ unset ROCKY_MODEL
 The final success event is `response.completed`; Rocky does not send `[DONE]`.
 If the generation allowance runs out, the final event is `response.incomplete`
 with `incomplete_details.reason: "max_output_tokens"`. Any text received is partial.
-See the [Streaming Example](/?frame=help&doc=streaming) before writing an
+See the [Streaming Example](/help?doc=streaming) before writing an
 application parser.
 
 ## Example response

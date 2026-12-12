@@ -110,7 +110,7 @@
 				<p class="empty-students">
 					{students.length
 						? 'No students match your search.'
-						: 'No students are on this course roster yet. Add students in Edit Roster first.'}
+						: 'No students are on this course roster yet. Add students in Roster first.'}
 				</p>
 			{/each}
 		</div>
