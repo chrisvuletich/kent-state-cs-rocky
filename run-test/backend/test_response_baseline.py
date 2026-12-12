@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from unittest.mock import Mock, patch
 
+from bson import BSON
 from mongita import MongitaClientMemory
 
 from rocky_common.reasoning import QWEN4_MODEL
@@ -83,6 +84,31 @@ class ResponseBaseline(unittest.TestCase):
             self.assertIsNone(row["request"]["body"])
             self.assertEqual(row["request"]["malformed_body"]["byte_length"], len(body))
             self.assertEqual(result.headers["x-ratelimit-remaining-requests"], "9")
+        self.api.request_ai.assert_not_called()
+
+    def test_rejected_objects_do_not_leak_into_summaries_or_errors(self):
+        secret = {"api_key": "synthetic-secret"}
+        for fields in ({"model": secret}, {"conversation_id": secret}, {"previous_response_id": secret},
+                       {"input": [{"role": secret, "content": "hi"}]}):
+            with self.subTest(fields=fields):
+                result = self.post(**fields)
+                self.assertEqual(result.status_code, 400)
+                row = self.db.interactions.find_one({"_id": result.headers["x-request-id"]})
+                self.assertNotIn("synthetic-secret", str(row))
+                self.assertNotIn("synthetic-secret", str(result.json))
+        self.api.request_ai.assert_not_called()
+
+    def test_nested_tool_json_cannot_break_bson_encoding(self):
+        # The outer request is valid Unicode but decoding the embedded string
+        # produces a lone surrogate. Test the real encoder even under Mongita.
+        embedded = json.dumps({"value": chr(0xd800)})
+        for kind, key in (("function_call", "arguments"), ("function_call_output", "output")):
+            item = {"type": kind, "call_id": "test", key: embedded}
+            result = self.post(input=[item])
+            self.assertEqual(result.status_code, 400)
+            row = self.db.interactions.find_one({"_id": result.headers["x-request-id"]})
+            self.assertEqual(row["request"]["body"]["input"][0][key], "[REDACTED]")
+            BSON.encode(row["request"])
         self.api.request_ai.assert_not_called()
 
     def test_key_store_unavailable(self):
@@ -183,7 +209,11 @@ class ResponseBaseline(unittest.TestCase):
         api = self.api
         api.responses_col = Mock()
         api.responses_col.insert_one.side_effect = RuntimeError("synthetic database detail")
-        self.assert_terminal_error(self.post(store=True), 503, "response_storage_unavailable", "conversation")
+        buffered = self.post(store=True)
+        self.assert_terminal_error(buffered, 503, "response_storage_unavailable", "conversation")
+        row = self.db.interactions.find_one({"_id": buffered.headers["x-request-id"]})
+        self.assertEqual(row["response"]["output_text"], "reply")
+        self.assertNotIn("output_text", buffered.json)
         stream, upstream = make_granite_event_stream(api, [
             {"type": "delta", "text": "reply"},
             {"type": "completed", "telemetry": {}, "metadata": {
@@ -209,6 +239,40 @@ class ResponseBaseline(unittest.TestCase):
         old = {"key_id": "stable", "hash": "a"}
         self.assertEqual(scope(old), "credential:stable")
         self.assertNotEqual(scope(old), scope(dict(old, credential_id="rotated")))
+
+    def test_pending_call_budget_preserves_exchange_or_returns_context_error(self):
+        api = self.api
+        tool = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+        call = {"function": {"name": "lookup", "arguments": {}}}
+        with patch.object(api, "request_ai", return_value={
+            "output_text": "", "tool_calls": [call], "model": api.PUBLIC_MODEL, "metadata": {},
+        }):
+            first = self.post(input="lookup", store=True, tools=[tool])
+        cid = first.json["output"][0]["call_id"]
+        followup = {"previous_response_id": first.json["id"], "input": [
+            {"type": "function_call_output", "call_id": cid, "output": "ok"},
+        ]}
+        history = self.db.responses.find_one({"response_id": first.json["id"]})["context_messages"]
+        size = sum(map(api.message_character_count, history + followup["input"]))
+        api.MAX_CONTEXT_CHARS = size - 1
+        for stream in (True, False):
+            with patch.object(api, "request_ai_stream") as upstream:
+                self.assert_terminal_error(self.post(**followup, stream=stream),
+                                           400, "input_too_large", "validation")
+                upstream.assert_not_called()
+        api.request_ai.assert_not_called()
+        api.MAX_CONTEXT_CHARS = size
+        self.assertEqual(self.post(**followup).status_code, 200)
+        self.assertEqual(api.request_ai.call_args.args[0]["input"], history + followup["input"])
+
+    def test_multiple_text_blocks_include_separators_in_budget(self):
+        blocks = [{"type": "input_text", "text": text} for text in ("ab", "cd")]
+        messages = [{"role": "user", "content": blocks}]
+        self.api.MAX_CONTEXT_CHARS = 4
+        self.assert_terminal_error(self.post(input=messages), 400, "input_too_large", "validation")
+        self.api.request_ai.assert_not_called()
+        self.api.MAX_CONTEXT_CHARS = 5
+        self.assertEqual(self.post(input=messages).status_code, 200)
 
     def test_history_trimming(self):
         self.api.MAX_CONTEXT_CHARS = 5
@@ -286,6 +350,69 @@ class ResponseBaseline(unittest.TestCase):
         cid = "existing"
         api.conversations_col.insert_one({"user_id": "u", "conversation_id": cid})
         return cid
+
+    def test_private_history_outages_return_json_without_database_details(self):
+        api = self.api
+        cid = self.enable_web()
+        routes = [f"/conversations/{cid}", f"/conversations/{cid}/export"]
+        with api.app.test_client() as client, self.assertLogs(api.app.logger, level="WARNING") as logs:
+            for collection, method, paths in (
+                (api.conversations_col, "find", ["/conversations/list"]),
+                (api.conversations_col, "find_one", routes),
+                (api.messages_col, "find", routes),
+            ):
+                with patch.object(collection, method, side_effect=RuntimeError("synthetic database detail")):
+                    for path in paths:
+                        result = client.post(path, json={})
+                        self.assertEqual(result.status_code, 503)
+                        self.assertIsInstance(result.json["error"], str)
+                        self.assertNotIn("synthetic database detail", str(result.json))
+            self.assertEqual(client.post("/conversations/missing", json={}).status_code, 404)
+        self.assertNotIn("synthetic database detail", str(logs.output))
+
+    def test_timestamp_failure_does_not_lose_prompt_or_duplicate_assistant(self):
+        api = self.api
+        cid = self.enable_web()
+        update = api.conversations_col.update_one
+
+        def fail_timestamp(query, operation):
+            if "updated_at" in operation["$set"]:
+                raise RuntimeError("synthetic database detail")
+            return update(query, operation)
+
+        stream, _ = make_granite_event_stream(api, [
+            {"type": "delta", "text": "reply"},
+            {"type": "completed", "telemetry": {}, "metadata": {
+                "effective_effort": "medium", "requested_effort": None, "thinking_present": False,
+            }},
+        ])
+        with (patch.object(api.conversations_col, "update_one", side_effect=fail_timestamp),
+              patch.object(api, "request_ai_stream", return_value=stream),
+              self.assertLogs(api.app.logger, level="WARNING") as logs):
+            self.assertEqual(self.post(store=True, conversation_id=cid).status_code, 200)
+            response = self.post(store=True, stream=True, conversation_id=cid)
+            self.assertEqual(decode_sse_events(response)[-1]["type"], "response.completed")
+        self.assertNotIn("synthetic database detail", str(logs.output))
+        rows = api.load_conversation_messages(cid, "u")
+        self.assertEqual([(m["role"], m["status"]) for m in rows],
+                         [("user", "sent"), ("assistant", "sent")] * 2)
+        self.assertEqual(len(api.messages_to_granite_input(rows)), 4)
+        self.assertIsNone(api.conversations_col.find_one({"conversation_id": cid})["active_turn"])
+
+    def test_image_only_prompt_does_not_copy_an_earlier_message(self):
+        cid = self.enable_web()
+        image = json.loads(IMAGE_INPUT_FIXTURE.read_text())["input"][0]["content"][1]
+        messages = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "answer"},
+                    {"role": "user", "content": [image]}]
+        result = self.post(input=messages, store=True, conversation_id=cid)
+        self.assertEqual(result.status_code, 200)
+        row = self.db.interactions.find_one({"_id": result.headers["x-request-id"]})
+        self.assertEqual(row["request"]["input_text"], "")
+        prompt = self.api.load_conversation_messages(cid, "u")[0]
+        self.assertEqual(prompt["content"], "")
+        self.assertEqual(len(prompt["input_images"]), 1)
+        self.assertEqual(self.post(store=True, conversation_id=cid).status_code, 200)
+        self.assertEqual(self.api.request_ai.call_args.args[0]["input"][0]["content"], prompt["input_images"])
 
     def test_web_stream_holds_claim_until_completion_or_disconnect(self):
         api = self.api

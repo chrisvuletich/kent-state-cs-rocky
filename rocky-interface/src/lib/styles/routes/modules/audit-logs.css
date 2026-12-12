@@ -55,3 +55,8 @@
 		width: 100%;
 	}
 }
+
+/* Shared by the Audit Logs and API Keys tables; both views import this file. */
+.table-role-cell {
+	text-transform: capitalize;
+}

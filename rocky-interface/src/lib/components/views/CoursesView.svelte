@@ -25,7 +25,14 @@
 	import { fetchCourseDetails, fetchCourseGroups, fetchCourses } from '$lib/api/content';
 	import { fetchUsersForViews } from '$lib/api/users';
 	import { parseCanvasRosterEmails } from '$lib/courses/canvasRoster';
-	import { appHref, courseParamFromPathname, parseCourseId } from '$lib/navigation/appRoute';
+	import { goto } from '$app/navigation';
+	import {
+		appHref,
+		buildAppUrl,
+		courseParamFromPathname,
+		courseTabFromPathname,
+		parseCourseId
+	} from '$lib/navigation/appRoute';
 	import { focusScope } from '$lib/actions/focusScope';
 	import { handleTabListKeydown } from '$lib/accessibility/tabs';
 	import ViewShell from '$lib/components/ViewShell.svelte';
@@ -57,6 +64,22 @@
 	const page = routePage();
 
 	type CourseTab = 'home' | 'students' | 'groups' | 'edit-roster' | 'course-settings';
+
+	// The open tab lives in the address: /courses/42/roster. Home has no segment.
+	const courseTabSlugs: Record<CourseTab, string | null> = {
+		home: null,
+		students: 'students',
+		groups: 'groups',
+		'edit-roster': 'roster',
+		'course-settings': 'settings'
+	};
+
+	function courseTabFromSlug(slug: string | null): CourseTab {
+		const match = (Object.keys(courseTabSlugs) as CourseTab[]).find(
+			(tab) => courseTabSlugs[tab] === slug
+		);
+		return match ?? 'home';
+	}
 	type KeySlot = {
 		slotIndex: number;
 		baseKeyName: string;
@@ -1006,9 +1029,9 @@
 			activeTab !== 'groups')
 	)
 		groupActionTarget = null;
-	$: if (!availableTabs.includes(activeTab)) {
-		activeTab = 'home';
-	}
+	// A tab this person may not open, or one that does not exist, shows Home.
+	$: requestedTab = courseTabFromSlug(courseTabFromPathname($page.url.pathname));
+	$: activeTab = availableTabs.includes(requestedTab) ? requestedTab : 'home';
 	$: if (selectedCourse) {
 		const matchesByName = allUsers.filter((user) => user.displayName === selectedCourse.instructor);
 		const matchingUserByEmail = selectedCourse.instructorEmail
@@ -1061,6 +1084,8 @@
 		groupJoinError = null;
 		refreshingGroups = false;
 		clearSensitiveKeyState();
+		// A roster search belongs to the course it was typed in.
+		searchQuery = '';
 		newPersonalKeyName = '';
 		newGroupKeyNameByGroupId = {};
 		pendingMemberKeyLimitById = {};
@@ -1218,6 +1243,18 @@
 		}
 	}
 
+	function openCourseTab(tab: CourseTab) {
+		if (!selectedCourse || tab === activeTab) return;
+		void goto(
+			buildAppUrl($page.url, {
+				frame: 'courses',
+				courseId: selectedCourse.id,
+				courseTab: courseTabSlugs[tab]
+			}),
+			{ reset: false }
+		);
+	}
+
 	function askToRemoveMember(id: string, name: string) {
 		removeMemberTarget = { id, name };
 		removeMemberOpen = true;
@@ -1231,6 +1268,9 @@
 		} finally {
 			removeMemberPending = false;
 			removeMemberOpen = false;
+			// The button that opened the dialog may be gone with its row.
+			await tick();
+			document.querySelector<HTMLElement>('.course-people-search')?.focus();
 		}
 	}
 
@@ -1886,7 +1926,7 @@
 		</div>
 	{:else if visibleCourses.length === 0}
 		<div class="empty-state">
-			<p>No courses were found in the database.</p>
+			<p>You have no courses yet. Courses you teach or are enrolled in appear here.</p>
 		</div>
 	{:else if !selectedCourse}
 		<section class="section">
@@ -1897,8 +1937,9 @@
 				<p class="section-text">
 					The requested course does not exist or is not available to your account.
 				</p>
-				<a class="view-btn" href={appHref($page.url, { frame: 'courses' })}
-					>View available courses</a
+				<a
+					class="rk-button rk-button--secondary rk-button--md"
+					href={appHref($page.url, { frame: 'courses' })}>View available courses</a
 				>
 			</div>
 		</section>
@@ -1936,7 +1977,7 @@
 							class="view-btn"
 							class:course-tab-active={activeTab === tab}
 							onkeydown={handleTabListKeydown}
-							onclick={() => (activeTab = tab)}
+							onclick={() => openCourseTab(tab)}
 						>
 							{getTabLabel(tab)}
 						</button>
@@ -2321,7 +2362,8 @@
 							/>
 						</div>
 
-						<div class="table-container">
+						<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+						<div class="table-container" role="region" aria-label="Course roster" tabindex="0">
 							<table class="data-table course-people-table">
 								<colgroup>
 									<col />

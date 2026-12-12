@@ -6,7 +6,8 @@ streaming, and image-input behavior.
 
 ## The frontend in one minute
 
-- SvelteKit renders one authenticated workspace at `/`.
+- SvelteKit renders the signed-in screens under `src/routes/(app)/`, one path
+  per screen, inside one shared shell.
 - The URL selects the active frame and any selected course, conversation, help
   document, or analytics filters.
 - SvelteKit server routes proxy authenticated requests to the Flask backend.
@@ -25,13 +26,14 @@ path under `src/routes/(app)/`, so each is loaded as its own bundle:
 ```text
 /dashboard
 /courses/3
+/courses/3/roster
 /chat?conversation=<conversation-id>
 /help?doc=<document-id>
 /analytics?range=24h&dimension=user
 ```
 
 `/` is only an entry point. It redirects to the page the person was last on
-(the short-lived `rocky_current_frame` cookie), or to the role's starting page
+(the short-lived `rocky_last_frame` cookie), or to the role's starting page
 after sign-in. Links of the older `/?frame=courses&course=3` form redirect to
 the matching path, so bookmarks keep working; do not write new links that way.
 Do not add another active-frame copy in a Svelte store or browser storage.

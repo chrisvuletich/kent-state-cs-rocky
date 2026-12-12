@@ -5,7 +5,7 @@ import { internalProxyHeaders } from '$lib/server/backendSecurity';
 import { verifyMicrosoftIdToken } from '$lib/server/microsoftAuth';
 import { createSessionToken } from '$lib/server/sessionAuth';
 
-const FRAME_COOKIE_NAME = 'rocky_current_frame';
+const FRAME_COOKIE_NAME = 'rocky_last_frame';
 type MicrosoftLoginRequest = {
 	idToken?: string;
 };

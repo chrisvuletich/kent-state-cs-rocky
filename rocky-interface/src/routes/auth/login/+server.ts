@@ -3,7 +3,7 @@ import { getUserByEmail, SESSION_COOKIE_NAME, SESSION_COOKIE_OPTIONS } from '$li
 import { ENABLE_PREVIEW_AUTH } from '$lib/config/env';
 import { createSessionToken } from '$lib/server/sessionAuth';
 
-const FRAME_COOKIE_NAME = 'rocky_current_frame';
+const FRAME_COOKIE_NAME = 'rocky_last_frame';
 // Preview-only login endpoint. Microsoft OAuth issues sessions through /auth/microsoft/login.
 export const POST: RequestHandler = async ({ request, cookies }) => {
 	if (!ENABLE_PREVIEW_AUTH) {

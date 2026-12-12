@@ -135,6 +135,32 @@ class MongoTests(unittest.TestCase):
         self.assertLessEqual(plan["executionStats"]["totalDocsExamined"], 25)
         self.assertNotIn("'stage': 'SORT'", str(plan["queryPlanner"]["winningPlan"]))
 
+    def test_website_history_fetches_only_images_that_survive_trimming(self):
+        api = self.load_chat_api()
+        api.DB_BACKEND = "mongodb"
+        api.ENABLE_IMAGE_INPUT = True
+        api.MAX_IMAGES_PER_REQUEST = 1
+        for n in range(2):
+            image = {"type": "input_image", "byte_length": 3, "width": 1, "height": 1,
+                     "image_base64": ("b2xk", "bmV3")[n]}
+            api.save_message("c", "u", "user", "", input_images=[image], turn_id=str(n))
+            api.save_message("c", "u", "assistant", "answer", turn_id=str(n))
+        recent = api.load_recent_messages("c", "u")
+        self.assertNotIn("image_base64", str(recent))
+        history = api.messages_to_granite_input(recent)
+        payload, _, omitted, retained = api.build_granite_payload_with_context({"input": "hi"}, history)
+        self.assertEqual(omitted, 2)
+        with patch.object(api.messages_col, "find", wraps=api.messages_col.find) as query:
+            api.load_retained_images(retained, "c", "u")
+            self.assertEqual(query.call_args.args[0]["_id"]["$in"], [recent[2]["_id"]])
+        self.assertEqual(payload["input"][0]["content"], [image])
+        self.assertNotIn("_source_id", str(payload))
+        exported = api.load_conversation_messages("c", "u")
+        self.assertEqual([row["input_images"][0]["image_base64"] for row in exported[::2]],
+                         ["b2xk", "bmV3"])
+        with self.assertRaises(ValueError):
+            api.load_retained_images(history[:2], "c", "different-user")
+
     def test_public_rejections_finalize_once_and_release_active_count(self):
         api = self.load_chat_api()
         db = self.db

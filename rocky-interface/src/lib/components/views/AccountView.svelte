@@ -5,7 +5,7 @@
 	import ViewShell from '$lib/components/ViewShell.svelte';
 	import { profilePictureOptions } from '$lib/settings/userSettings';
 	import { updateCurrentUserSetting } from '$lib/api/userSettings';
-	import { applyThemePreference, setThemePreference } from '$lib/stores/themeStore';
+	import { activeTheme, applyThemePreference, setThemePreference } from '$lib/stores/themeStore';
 	import { fetchMyUsage } from '$lib/api/analytics';
 	import { fetchCourses } from '$lib/api/content';
 	import { fetchCourseApiKeys } from '$lib/api/courses';
@@ -142,6 +142,13 @@
 		if (count === 0) return 'No API Keys';
 		return `${count} API Key${count === 1 ? '' : 's'}`;
 	}
+
+	// The sidebar's account menu can also change the theme; keep this switch in step.
+	onMount(() =>
+		activeTheme.subscribe((theme) => {
+			if (theme) themePreference = theme;
+		})
+	);
 
 	onMount(async () => {
 		if (!currentUser) {

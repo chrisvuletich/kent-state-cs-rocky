@@ -27,7 +27,7 @@ function layoutEvent(user: User | null = ACTIVE_USER) {
 			userSettings: getDefaultUserSettings(),
 			initialFrame: 'dashboard'
 		},
-		url: new URL('http://rocky.example.invalid/dashboard')
+		route: { id: '/(app)/dashboard' }
 	};
 }
 
@@ -43,7 +43,7 @@ describe('signed-in layout user settings', () => {
 
 	it('sends a student who opens an administrator page to the dashboard', async () => {
 		const event = layoutEvent({ ...ACTIVE_USER, isAdmin: false, role: 'student' });
-		event.url = new URL('http://rocky.example.invalid/audit');
+		event.route = { id: '/(app)/audit' };
 
 		await expect(load(event as never)).rejects.toMatchObject({
 			status: 303,
@@ -88,11 +88,8 @@ describe('signed-in layout user settings', () => {
 		const data = await load(event as never);
 
 		expect(backendFetch).not.toHaveBeenCalled();
-		expect(event.cookies.set).toHaveBeenCalledWith(
-			'rocky_current_frame',
-			'dashboard',
-			expect.objectContaining({ path: '/' })
-		);
+		// The last-page cookie is written in the browser, so a hover preload cannot set it.
+		expect(event.cookies.set).not.toHaveBeenCalled();
 		expect(event.cookies.set).not.toHaveBeenCalledWith(
 			themeCookieName(ACTIVE_USER.id),
 			expect.anything(),

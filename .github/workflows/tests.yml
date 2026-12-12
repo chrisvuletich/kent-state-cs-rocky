@@ -42,6 +42,24 @@ jobs:
           name: backend-test-log
           path: run-test/logs/backend-tests.log
 
+  mongodb-tests:
+    runs-on: ubuntu-latest
+    # Supplies mongod, mongodump and mongorestore. The test suite starts its
+    # own disposable loopback server; do not configure a service or a URI.
+    container: mongo:8.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3-venv
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r rocky-backend/requirements.txt -r run-test/requirements-compat.txt
+      - name: Run MongoDB integration tests
+        env:
+          PYTHONPATH: rocky-backend
+        run: .venv/bin/python -B -m unittest discover -s run-test/integration/mongodb -v
+
   frontend-tests:
     runs-on: ubuntu-latest
     env:
@@ -138,3 +156,6 @@ jobs:
       - name: Run Granite bridge tests
         working-directory: granite-llm-server
         run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Test provider deadlines and cancellation on loopback
+        run: python -B run-test/integration/test_ollama_transport.py -v

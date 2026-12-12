@@ -33,9 +33,6 @@
 .api-keys-table td {
 	padding-inline: var(--space-md);
 }
-.table-role-cell {
-	text-transform: capitalize;
-}
 /* Only keys that are switched off are tinted, so they stand out in a long list. */
 .api-key-inactive {
 	background: var(--rk-sunken);

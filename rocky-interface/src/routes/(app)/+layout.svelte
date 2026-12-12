@@ -21,6 +21,14 @@
 	onMount(() => {
 		hydrated = true;
 	});
+
+	// Remembered for an hour so that opening "/" returns to the page the person was
+	// last on. Written here, not on the server, because the server also loads pages
+	// that are only hovered over. (An earlier cookie, rocky_current_frame, was set by
+	// the server and could not be changed from here; it is no longer read.)
+	$effect(() => {
+		document.cookie = `rocky_last_frame=${frame}; path=/; max-age=3600; samesite=lax`;
+	});
 </script>
 
 <svelte:head>

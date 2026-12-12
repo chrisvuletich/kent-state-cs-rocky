@@ -43,6 +43,46 @@ class ProviderBaseline(unittest.TestCase):
                     self.assertNotIn("private", response.get_data(as_text=True))
                 self.assertEqual(provider.close_calls, 1)
 
+    def test_invalid_finish_reasons_never_publish_success_or_final_text(self):
+        for fields in ({"done_reason": "cancelled"}, {"done_reason": "error"},
+                       {"done_reason": "unknown"}, {"stop_reason": "error"},
+                       {"done_reason": "stop", "stop_reason": "length"},
+                       {"done_reason": False, "stop_reason": "stop"}):
+            for stream in (False, True):
+                with self.subTest(fields=fields, stream=stream):
+                    provider = make_ollama_response({
+                        "done": True, **fields, "message": {"content": "discard this"},
+                    })
+                    with patch.object(httpx.AsyncClient, "stream", return_value=provider):
+                        response = self.post(stream=stream)
+                    self.assertEqual(response.status_code, 200 if stream else 502)
+                    self.assertNotIn("discard this", response.get_data(as_text=True))
+                    if stream:
+                        events = decode_ndjson(response)
+                        self.assertEqual([e["type"] for e in events], ["started", "error"])
+                        failure = events[-1]
+                    else:
+                        failure = response.json
+                    self.assertEqual(failure["error"]["type"], "invalid_model_response")
+                    self.assertEqual(provider.close_calls, 1)
+
+    def test_fallback_stop_reason_cannot_authorize_tool_calls(self):
+        call = {"function": {"name": "lookup", "arguments": {}}}
+        tool = {"name": "lookup", "parameters": {"type": "object"}}
+        for stream in (False, True):
+            provider = make_ollama_response({
+                "done": True, "stop_reason": "stop", "message": {"content": "", "tool_calls": [call]},
+            })
+            with (self.subTest(stream=stream),
+                  patch.object(httpx.AsyncClient, "stream", return_value=provider),
+                  self.assertRaises(client.OllamaCallError) as failure):
+                if stream:
+                    list(client.call_ollama_chat_stream("fixture", [], tools=[tool]).events(1))
+                else:
+                    client.call_ollama_chat("fixture", [], tools=[tool])
+            self.assertEqual(failure.exception.kind, "invalid_response")
+            self.assertEqual(provider.close_calls, 1)
+
     def test_buffered_body_has_a_size_limit(self):
         provider = ProviderResponse([b"1234", b"5678"])
         with patch.object(httpx.AsyncClient, "stream", return_value=provider), \

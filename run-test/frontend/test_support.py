@@ -558,14 +558,12 @@ class FrontendBrowserTestCase(unittest.TestCase):
         *,
         allowed_message_fragments: tuple[str, ...] = (),
     ):
-        # The browser suite starts no model service. Students land in chat, which asks
-        # that service what it supports, so that one failed request is expected here.
-        allowed_message_fragments = (*allowed_message_fragments, "/api/chat/capabilities")
         entries = self._read_browser_console()
         errors = [
             entry.get("message", "")
             for entry in entries
             if entry.get("level") == "SEVERE"
+            and not self._is_expected_model_outage(entry.get("message", ""))
             and not any(
                 fragment in entry.get("message", "")
                 for fragment in allowed_message_fragments
@@ -574,6 +572,15 @@ class FrontendBrowserTestCase(unittest.TestCase):
         self.assertFalse(
             errors,
             msg="Unexpected browser console error(s):\n" + "\n".join(errors),
+        )
+
+    @staticmethod
+    def _is_expected_model_outage(message: str) -> bool:
+        # The browser suite starts no model service. Chat asks that service what it
+        # supports, and Rocky answers "upstream unavailable" (502 or 503). Only that
+        # answer is expected: any other failure of this request still fails the test.
+        return "/api/chat/capabilities" in message and (
+            "status of 502" in message or "status of 503" in message
         )
 
     def _read_browser_console(self):
