@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
 	courseParamFromPathname,
+	courseTabFromPathname,
+	frameFromRouteId,
 	frameFromPathname,
 	appHref,
 	buildAppUrl,
@@ -73,6 +75,23 @@ describe('app route state', () => {
 		expect(courseParamFromPathname('/courses/42')).toBe('42');
 		expect(courseParamFromPathname('/courses')).toBeNull();
 		expect(courseParamFromPathname('/chat/42')).toBeNull();
+	});
+
+	it('builds and reads course tab paths', () => {
+		const here = new URL('https://rocky.example/courses/42');
+		expect(appHref(here, { frame: 'courses', courseId: 42, courseTab: 'roster' })).toBe(
+			'/courses/42/roster'
+		);
+		expect(appHref(here, { frame: 'courses', courseId: 42, courseTab: null })).toBe('/courses/42');
+		expect(appHref(here, { frame: 'courses', courseId: 42, courseTab: '../x' })).toBe(
+			'/courses/42'
+		);
+		expect(courseTabFromPathname('/courses/42/roster')).toBe('roster');
+		expect(courseTabFromPathname('/courses/42')).toBeNull();
+		expect(courseParamFromPathname('/courses/42/roster')).toBe('42');
+		expect(frameFromRouteId('/(app)/courses/[[courseId]]/[[tab]]')).toBe('courses');
+		expect(frameFromRouteId('/login')).toBeNull();
+		expect(frameFromRouteId(null)).toBeNull();
 	});
 
 	it('sends "/" to the remembered page', () => {

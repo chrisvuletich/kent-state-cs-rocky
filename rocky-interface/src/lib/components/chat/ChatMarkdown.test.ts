@@ -26,6 +26,26 @@ describe('ChatMarkdown', () => {
 		expect(body).toContain('It costs $5 or $10.');
 	});
 
+	it.each(['So we get $$x = 1$$ which holds.', '- Item: $$a^2$$', 'Then \\[ a+b \\] follows.'])(
+		'renders display maths written inside a line: %s',
+		(source) => {
+			const { body } = render(ChatMarkdown, { props: { source } });
+
+			expect(body).toContain('katex-display');
+			expect(body).not.toContain('$$');
+		}
+	);
+
+	it.each([
+		'The fee is 5$ and 10$.',
+		'5$ and 10$ are the two prices.',
+		'Use $PATH and $HOME here.'
+	])('leaves dollar signs that are not maths as text: %s', (source) => {
+		const { body } = render(ChatMarkdown, { props: { source } });
+
+		expect(body).not.toContain('class="katex"');
+	});
+
 	it('highlights a code block that names its language and escapes its contents', () => {
 		const { body } = render(ChatMarkdown, {
 			props: { source: '```python\ndef area(r):\n    return "<b>" + str(r)\n```' }

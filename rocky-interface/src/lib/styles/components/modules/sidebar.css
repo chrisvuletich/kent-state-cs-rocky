@@ -319,7 +319,8 @@
 	position: fixed;
 	left: calc(var(--size-sidebar-width) + var(--space-sm));
 	top: var(--space-md);
-	bottom: var(--space-md);
+	/* As tall as its list, up to the window. */
+	max-height: calc(100dvh - 2 * var(--space-md));
 	width: 320px;
 	overflow: hidden;
 	display: flex;

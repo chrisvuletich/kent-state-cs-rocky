@@ -5,7 +5,8 @@
 	import { page } from '$app/state';
 	let { children } = $props();
 	// Signed-in screens bring their own shell and <main>; see routes/(app)/+layout.svelte.
-	let hasAppShell = $derived(page.route.id?.startsWith('/(app)') ?? false);
+	// An error page replaces that shell, so it needs the plain <main> below.
+	let hasAppShell = $derived(!page.error && (page.route.id?.startsWith('/(app)') ?? false));
 </script>
 
 <FeedbackPopup />

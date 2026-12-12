@@ -89,8 +89,7 @@ class ResponsiveLayoutE2ETests(FrontendBrowserTestCase):
                     """
                 )
                 self.assertIn(layout["overflowY"], ("auto", "scroll"))
-                # The compact sidebar may fit without scrolling; it must never be clipped.
-                self.assertGreaterEqual(layout["navScrollHeight"], layout["navClientHeight"])
+                # The compact sidebar may fit without scrolling; it must never run under the footer.
                 self.assertLessEqual(layout["navBottom"], layout["footerTop"] + 1)
 
                 last_link_is_reachable = self.driver.execute_script(

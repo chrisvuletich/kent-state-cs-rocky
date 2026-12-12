@@ -1,6 +1,6 @@
 <script lang="ts">
 	import '$lib/styles/routes/views/chat.css';
-	import { goto } from '$app/navigation';
+	import { afterNavigate, goto } from '$app/navigation';
 	import { routePage } from '$lib/stores/routePage';
 	import { onDestroy, onMount, tick } from 'svelte';
 	import ChatComposer from '$lib/components/chat/ChatComposer.svelte';
@@ -689,6 +689,12 @@
 	function handleConversationPopState(): void {
 		void syncConversationFromLocation();
 	}
+
+	// A link to /chat or to another conversation keeps this view mounted, so the
+	// sidebar's "New chat" and "Chat" links must be followed here, not only on mount.
+	afterNavigate((navigation) => {
+		if (navigation.type === 'link') void syncConversationFromLocation();
+	});
 
 	async function selectStarterPrompt(prompt: string) {
 		input = prompt;

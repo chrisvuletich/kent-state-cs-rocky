@@ -50,3 +50,15 @@
 .hljs-strong {
 	font-weight: var(--font-weight-bold);
 }
+
+/* Help Center code blocks keep a dark background in both themes, so they take
+   the dark code colours even when the page is light. */
+.api-doc pre,
+.markdown-documentation pre {
+	--rk-code-comment: #a3aebf;
+	--rk-code-keyword: #c4a7ff;
+	--rk-code-string: #8fd6a6;
+	--rk-code-number: #f5b97a;
+	--rk-code-title: #8dbbf2;
+	--rk-code-builtin: #7ad3e0;
+}

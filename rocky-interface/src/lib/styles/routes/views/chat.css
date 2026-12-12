@@ -132,6 +132,15 @@
 	color: var(--chat-navy);
 }
 
+/* On a wide screen the sidebar's "New chat" is always in view, so the history
+   panel does not repeat it. Below 769px the sidebar is a drawer and these stay. */
+@media (min-width: 769px) {
+	.chat-new-button,
+	.chat-collapsed-new {
+		display: none !important;
+	}
+}
+
 .chat-new-button {
 	display: flex;
 	width: 100%;
@@ -741,7 +750,8 @@
 .chat-markdown .markdown-code-block pre {
 	max-width: 100%;
 	margin: 0;
-	padding: var(--space-2xl) var(--space-lg) var(--space-lg);
+	/* Top padding clears the copy button (6px offset + 28px tall). */
+	padding: 42px var(--space-lg) var(--space-lg);
 	overflow-x: auto;
 }
 

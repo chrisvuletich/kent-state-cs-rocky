@@ -1,19 +1,18 @@
 import { redirect } from '@sveltejs/kit';
-import { appPath, frameFromPathname } from '$lib/navigation/appRoute';
+import { appPath, frameFromRouteId } from '$lib/navigation/appRoute';
 import { getSettingsForUser } from '$lib/server/userSettingsStore';
 import { THEME_COOKIE_OPTIONS, themeCookieName } from '$lib/server/themePreferenceCookie';
 import { canAccessFrame } from '$lib/types/frame';
 import type { LayoutServerLoad } from './$types';
 
-const FRAME_COOKIE_NAME = 'rocky_current_frame';
-const FRAME_COOKIE_MAX_AGE_SECONDS = 60 * 60;
-
-export const load: LayoutServerLoad = async ({ cookies, locals, url }) => {
+// This reads the route, not the full address, so it runs again when the screen
+// changes but not for a move between courses, course tabs or conversations.
+export const load: LayoutServerLoad = async ({ cookies, locals, route }) => {
 	if (!locals.currentUser) {
 		throw redirect(303, '/login');
 	}
 
-	const frame = frameFromPathname(url.pathname) ?? 'dashboard';
+	const frame = frameFromRouteId(route.id) ?? 'dashboard';
 	if (!canAccessFrame(frame, locals.currentUser.isAdmin)) {
 		throw redirect(303, appPath('dashboard'));
 	}
@@ -28,13 +27,6 @@ export const load: LayoutServerLoad = async ({ cookies, locals, url }) => {
 			THEME_COOKIE_OPTIONS
 		);
 	}
-
-	// Remembered so that opening "/" returns to the page the person was last on.
-	cookies.set(FRAME_COOKIE_NAME, frame, {
-		path: '/',
-		maxAge: FRAME_COOKIE_MAX_AGE_SECONDS,
-		sameSite: 'lax'
-	});
 
 	return {
 		currentUser: locals.currentUser,

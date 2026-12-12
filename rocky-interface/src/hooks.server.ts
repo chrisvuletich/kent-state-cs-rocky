@@ -8,7 +8,7 @@ import { readSessionEmail } from '$lib/server/sessionAuth';
 import { parseThemeCookie, themeCookieName } from '$lib/server/themePreferenceCookie';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-const FRAME_COOKIE_NAME = 'rocky_current_frame';
+const FRAME_COOKIE_NAME = 'rocky_last_frame';
 
 function isPathAllowedForDeactivated(pathname: string): boolean {
 	if (pathname === '/deactivated' || pathname === '/logout') {

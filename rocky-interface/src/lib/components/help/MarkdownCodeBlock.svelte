@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import hljs from 'highlight.js/lib/common';
 	import '$lib/styles/components/modules/code-highlight.css';
 
@@ -10,8 +11,28 @@
 	let resetTimer: ReturnType<typeof setTimeout>;
 
 	// Only a language the block names is highlighted; guessing is slow and often wrong.
-	$: language = (lang || '').trim().split(/\s+/)[0].toLowerCase();
-	$: highlighted = highlight(text, language);
+	function languageOf(value: string): string {
+		return (value || '').trim().split(/\s+/)[0].toLowerCase();
+	}
+
+	$: language = languageOf(lang);
+	// A block that is still being streamed changes on every token. Highlighting it
+	// each time repeats the whole block, so wait until the text has settled.
+	let highlighted: string | null = highlight(text, languageOf(lang));
+	let highlightedSource = text;
+	let highlightedLanguage = languageOf(lang);
+	let highlightTimer: ReturnType<typeof setTimeout>;
+	$: if (text !== highlightedSource || language !== highlightedLanguage) {
+		const nextText = text;
+		const nextLanguage = language;
+		highlightedSource = nextText;
+		highlightedLanguage = nextLanguage;
+		highlighted = null;
+		clearTimeout(highlightTimer);
+		highlightTimer = setTimeout(() => {
+			highlighted = highlight(nextText, nextLanguage);
+		}, 150);
+	}
 
 	function highlight(source: string, name: string): string | null {
 		if (!name || !hljs.getLanguage(name)) return null;
@@ -22,6 +43,11 @@
 			return null;
 		}
 	}
+
+	onDestroy(() => {
+		clearTimeout(highlightTimer);
+		clearTimeout(resetTimer);
+	});
 
 	async function copyCode() {
 		try {

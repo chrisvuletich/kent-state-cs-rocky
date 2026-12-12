@@ -10,7 +10,7 @@
 	import { sidebarOpen } from '$lib/stores/sidebarStore';
 	import { appHref, courseParamFromPathname, parseCourseId } from '$lib/navigation/appRoute';
 	import { focusScope } from '$lib/actions/focusScope';
-	import { setThemePreference } from '$lib/stores/themeStore';
+	import { activeTheme, applyThemePreference, setThemePreference } from '$lib/stores/themeStore';
 	import type { ThemePreference } from '$lib/settings/userSettings';
 
 	const frameIcons: Record<FrameName, string> = {
@@ -87,6 +87,8 @@
 	let accountMenuButton = $state<HTMLButtonElement | null>(null);
 	let themePreference = $state<ThemePreference>('light');
 	let themeError = $state<string | null>(null);
+	let themeSaving = false;
+	let unsubscribeTheme: (() => void) | null = null;
 	let mobileMediaQuery: MediaQueryList | null = null;
 
 	function focusFirstCourseMenuItem() {
@@ -141,6 +143,9 @@
 		if (browser) {
 			themePreference =
 				document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+			unsubscribeTheme = activeTheme.subscribe((theme) => {
+				if (theme) themePreference = theme;
+			});
 			mobileMediaQuery = window.matchMedia('(max-width: 768px)');
 			handleViewportChange(mobileMediaQuery);
 			mobileMediaQuery.addEventListener('change', handleViewportChange);
@@ -150,6 +155,7 @@
 
 	onDestroy(() => {
 		if (browser) {
+			unsubscribeTheme?.();
 			mobileMediaQuery?.removeEventListener('change', handleViewportChange);
 			document.removeEventListener('pointerdown', handleDocumentPointerDown, true);
 		}
@@ -184,9 +190,13 @@
 		}
 	}
 
-	function toggleAccountMenu() {
+	async function toggleAccountMenu() {
 		accountMenuOpen = !accountMenuOpen;
-		if (accountMenuOpen) courseMenuOpen = false;
+		if (!accountMenuOpen) return;
+		courseMenuOpen = false;
+		// The menu sits above its button, so Tab would leave it. Start inside it.
+		await tick();
+		accountGroupElement?.querySelector<HTMLElement>('.sidebar-account-menu-item')?.focus();
 	}
 
 	function handleAccountFocusOut(event: FocusEvent) {
@@ -200,16 +210,17 @@
 	}
 
 	async function toggleTheme() {
+		if (themeSaving) return;
 		const previous = themePreference;
-		themePreference = previous === 'dark' ? 'light' : 'dark';
+		themeSaving = true;
 		themeError = null;
 		try {
-			await setThemePreference(themePreference);
-			document.documentElement.style.colorScheme = themePreference;
+			await setThemePreference(previous === 'dark' ? 'light' : 'dark');
 		} catch {
-			themePreference = previous;
-			document.documentElement.setAttribute('data-theme', previous);
+			applyThemePreference(previous);
 			themeError = 'The theme could not be saved. Try again.';
+		} finally {
+			themeSaving = false;
 		}
 	}
 

@@ -3,6 +3,8 @@ import { canAccessFrame, isFrameName, type FrameName } from '$lib/types/frame';
 export type AppDestination = {
 	frame: FrameName;
 	courseId?: number | null;
+	/** A course tab's URL name, such as "roster". Omit for the course's first tab. */
+	courseTab?: string | null;
 	conversationId?: string | null;
 	documentId?: string | null;
 };
@@ -67,10 +69,15 @@ export function isAccessibleRequestedFrame(value: string | null, isAdmin: boolea
 	return isFrameName(normalizedFrame) && canAccessFrame(normalizedFrame, isAdmin);
 }
 
-/** Each screen has its own path: /chat, /courses/42, /help?doc=intro. */
-export function appPath(frame: FrameName, courseId?: number | null): string {
+/** Each screen has its own path: /chat, /courses/42, /courses/42/roster, /help?doc=intro. */
+export function appPath(
+	frame: FrameName,
+	courseId?: number | null,
+	courseTab?: string | null
+): string {
 	if (frame === 'courses' && Number.isSafeInteger(courseId) && (courseId ?? 0) > 0) {
-		return `/courses/${courseId}`;
+		const tab = /^[a-z][a-z-]{0,31}$/.test(courseTab ?? '') ? `/${courseTab}` : '';
+		return `/courses/${courseId}${tab}`;
 	}
 	return `/${frame}`;
 }
@@ -91,9 +98,21 @@ export function courseParamFromPathname(pathname: string): string | null {
 	}
 }
 
+/** The tab segment of /courses/<id>/<tab>, or null when the path names no tab. */
+export function courseTabFromPathname(pathname: string): string | null {
+	const [, frame, , tab] = pathname.split('/');
+	return frame === 'courses' && tab ? tab.toLowerCase() : null;
+}
+
+/** The screen a route belongs to, from its id: "/(app)/courses/[[courseId]]" is "courses". */
+export function frameFromRouteId(routeId: string | null): FrameName | null {
+	const segment = routeId?.split('/')[2] ?? '';
+	return isFrameName(segment) ? segment : null;
+}
+
 export function buildAppUrl(current: Pick<URL, 'href'>, destination: AppDestination): URL {
 	const url = new URL(current.href);
-	url.pathname = appPath(destination.frame, destination.courseId);
+	url.pathname = appPath(destination.frame, destination.courseId, destination.courseTab);
 	url.hash = '';
 
 	for (const key of frameSpecificQueryKeys) {
