@@ -20,9 +20,16 @@
 
 .analytics-command-bar {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
-	gap: var(--space-lg);
+	gap: var(--space-sm) var(--space-lg);
 	min-width: 0;
+}
+
+.analytics-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--space-sm);
 }
 
 .analytics-window-control {
@@ -80,6 +87,9 @@
 	background: #159447;
 	box-shadow: 0 0 0 3px color-mix(in srgb, #159447 12%, transparent);
 }
+.analytics-live-state.stale {
+	color: var(--color-text-warning);
+}
 .analytics-live-state.stale .live-dot {
 	background: #c27600;
 	box-shadow: 0 0 0 3px color-mix(in srgb, #c27600 12%, transparent);
@@ -103,9 +113,14 @@
 	border: 1px solid var(--color-gray-300);
 	border-radius: var(--radius-sm);
 	cursor: pointer;
+	white-space: nowrap;
+}
+.analytics-refresh:disabled {
+	color: var(--rk-text-disabled);
+	cursor: not-allowed;
 }
 
-.analytics-refresh:hover {
+.analytics-refresh:hover:not(:disabled) {
 	background: var(--color-bg-secondary);
 	border-color: var(--color-accent);
 }
@@ -385,7 +400,7 @@
 }
 .analytics-lower-grid {
 	display: grid;
-	grid-template-columns: minmax(300px, 0.95fr) minmax(390px, 1.35fr) minmax(270px, 0.9fr);
+	grid-template-columns: minmax(0, 1fr);
 	align-items: stretch;
 	border: 1px solid var(--color-gray-200);
 	background: var(--color-bg-primary);
@@ -393,14 +408,22 @@
 	min-height: 430px;
 }
 .analytics-breakdown-panel,
-.analytics-requests-panel,
-.analytics-detail-panel {
+.analytics-requests-panel {
 	min-width: 0;
 	padding: var(--space-md);
 }
-.analytics-breakdown-panel,
-.analytics-requests-panel {
-	border-right: 1px solid var(--color-gray-200);
+.analytics-breakdown-panel {
+	border-bottom: 1px solid var(--color-gray-200);
+}
+/* Side by side only where both tables fit without scrolling sideways. */
+@media (min-width: 1500px) {
+	.analytics-lower-grid {
+		grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+	}
+	.analytics-breakdown-panel {
+		border-right: 1px solid var(--color-gray-200);
+		border-bottom: 0;
+	}
 }
 .panel-heading {
 	display: flex;
@@ -494,7 +517,7 @@
 	white-space: nowrap;
 }
 .analytics-table-scroll td {
-	max-width: 190px;
+	max-width: 320px;
 	padding: 9px 8px;
 	border-bottom: 1px solid var(--color-gray-200);
 	color: var(--color-text-primary);
@@ -509,21 +532,32 @@
 }
 .breakdown-table-scroll,
 .requests-table-scroll {
-	max-height: 345px;
+	max-height: 460px;
+}
+.breakdown-table-scroll:focus-visible {
+	outline: 2px solid var(--rk-focus);
+	outline-offset: 2px;
 }
 .requests-table-scroll {
 	margin-top: var(--space-sm);
 }
 .requests-table-scroll table {
-	min-width: 650px;
+	min-width: 560px;
 }
 .requests-table-scroll tbody tr {
 	cursor: pointer;
 }
-.requests-table-scroll tbody tr:hover,
+.requests-table-scroll td:nth-child(-n + 4),
+.requests-table-scroll th:nth-child(-n + 4) {
+	text-align: left;
+}
+.requests-table-scroll tbody tr:hover {
+	background: var(--color-bg-secondary);
+}
 .requests-table-scroll tbody tr:focus-visible {
 	background: var(--color-bg-secondary);
-	outline: none;
+	outline: 2px solid var(--rk-focus);
+	outline-offset: -2px;
 }
 .requests-table-scroll tbody tr.selected {
 	background: var(--color-accent-light);
@@ -601,9 +635,34 @@
 	color: var(--color-text-accent);
 }
 
+/* The request detail slides over the page from the right, so the two tables
+   keep their full width. It only exists while a request is open. */
 .analytics-detail-panel {
+	position: fixed;
+	z-index: var(--rk-z-drawer);
+	top: 0;
+	right: 0;
+	bottom: 0;
+	display: none;
+	width: min(480px, 100vw);
+	padding: 0 var(--space-lg) var(--space-lg);
 	overflow: auto;
-	max-height: 430px;
+	overscroll-behavior: contain;
+	border-left: 1px solid var(--color-gray-300);
+	background: var(--color-bg-primary);
+	box-shadow: var(--shadow-xl);
+}
+.analytics-detail-panel.open {
+	display: block;
+}
+.analytics-detail-panel > .panel-heading {
+	position: sticky;
+	top: 0;
+	z-index: 1;
+	margin: 0 calc(-1 * var(--space-lg)) var(--space-sm);
+	padding: var(--space-md) var(--space-lg);
+	border-bottom: 1px solid var(--color-gray-200);
+	background: var(--color-bg-primary);
 }
 .detail-close {
 	display: inline-grid;
@@ -811,39 +870,12 @@
 	overflow-wrap: anywhere;
 }
 
-@media (max-width: 1180px) {
-	.analytics-lower-grid {
-		grid-template-columns: minmax(300px, 0.9fr) minmax(390px, 1.1fr);
-	}
-	.analytics-detail-panel {
-		grid-column: 1 / -1;
-		border-top: 1px solid var(--color-gray-200);
-		max-height: 360px;
-	}
-	.analytics-requests-panel {
-		border-right: 0;
-	}
-	.request-meta {
-		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 0 var(--space-xl);
-	}
-}
-
 @media (max-width: 900px) {
-	.analytics-command-bar {
-		flex-wrap: wrap;
-	}
 	.analytics-live-state {
-		order: 3;
+		margin-left: 0;
+	}
+	.analytics-actions {
 		flex-basis: 100%;
-		margin-left: 0;
-	}
-	.analytics-refresh {
-		margin-left: auto;
-	}
-	.analytics-command-bar .analytics-refresh + .analytics-refresh {
-		margin-left: 0;
 	}
 	.analytics-filter-grid {
 		grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -913,27 +945,6 @@
 	.analytics-lower-grid.show-requests .analytics-requests-panel {
 		display: block;
 	}
-	.analytics-detail-panel {
-		position: fixed;
-		z-index: 70;
-		left: var(--space-md);
-		right: var(--space-md);
-		bottom: max(var(--space-md), env(safe-area-inset-bottom));
-		max-height: min(72dvh, 620px);
-		display: none;
-		border: 1px solid var(--color-gray-300);
-		border-radius: var(--radius-lg) var(--radius-lg) var(--radius-sm) var(--radius-sm);
-		background: var(--color-bg-primary);
-		box-shadow: var(--shadow-xl);
-	}
-	.analytics-detail-panel.open {
-		display: block;
-	}
-	.request-meta {
-		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 0 var(--space-xl);
-	}
 }
 
 @media (max-width: 640px) {
@@ -962,7 +973,6 @@
 		min-height: 40px;
 		flex: 1 1 calc(50% - var(--space-sm));
 		justify-content: center;
-		margin-left: 0;
 	}
 	.analytics-filter-grid {
 		grid-template-columns: 1fr;
@@ -1019,13 +1029,14 @@
 	}
 	.requests-table-scroll tr {
 		display: grid;
-		grid-template-columns: minmax(0, 1.5fr) auto auto;
-		gap: 4px var(--space-md);
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 6px var(--space-md);
 		padding: var(--space-sm);
 		border-bottom: 1px solid var(--color-gray-200);
 	}
 	.requests-table-scroll td {
 		display: block;
+		min-width: 0;
 		max-width: none;
 		padding: 0;
 		border: 0;
@@ -1036,39 +1047,42 @@
 		margin-bottom: 1px;
 		color: var(--color-text-secondary);
 		content: attr(data-label);
-		font-size: 0.62rem;
+		font-size: 0.6875rem;
 		font-weight: var(--font-weight-semibold);
 	}
-	.requests-table-scroll td:nth-child(1),
+	/* Each request reads as a small card: who and which course, then when and
+	   how it ended, then its size and speed. */
 	.requests-table-scroll td:nth-child(2) {
-		grid-column: span 1;
-	}
-	.requests-table-scroll td:nth-child(2) {
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		grid-area: 1 / 1;
+		font-weight: var(--font-weight-semibold);
 	}
 	.requests-table-scroll td:nth-child(3) {
-		display: none;
+		grid-area: 1 / 2;
+	}
+	.requests-table-scroll td:nth-child(1) {
+		grid-area: 2 / 1;
+		white-space: normal;
 	}
 	.requests-table-scroll td:nth-child(4) {
-		grid-column: 1;
+		grid-area: 2 / 2;
 	}
-	.requests-table-scroll td:nth-child(5),
+	.requests-table-scroll td:nth-child(5) {
+		grid-area: 3 / 1;
+	}
 	.requests-table-scroll td:nth-child(6) {
-		grid-row: 2;
+		grid-area: 3 / 2;
 	}
 	.requests-table-scroll tr.selected {
 		box-shadow: inset 3px 0 var(--color-accent);
 	}
 	.analytics-detail-panel {
-		left: var(--space-sm);
-		right: var(--space-sm);
-		bottom: max(var(--space-sm), env(safe-area-inset-bottom));
-		padding: var(--space-md);
+		width: 100vw;
+		padding: 0 var(--space-md) max(var(--space-md), env(safe-area-inset-bottom));
+		border-left: 0;
 	}
-	.request-meta {
-		grid-template-columns: 1fr;
+	.analytics-detail-panel > .panel-heading {
+		margin-inline: calc(-1 * var(--space-md));
+		padding-inline: var(--space-md);
 	}
 	.review-reasons > div {
 		grid-template-columns: 1fr;

@@ -15,13 +15,16 @@
 	$: innerHeight = chartHeight - margin.top - margin.bottom;
 	$: maxRequests = Math.max(1, ...buckets.map((bucket) => bucket.requests));
 	$: maxTokens = Math.max(1, ...buckets.map((bucket) => bucket.usage.total_tokens));
+	// The plot width is passed in so both lines are redrawn when the panel is resized.
 	$: requestPath = linePath(
 		buckets.map((bucket) => bucket.requests),
-		maxRequests
+		maxRequests,
+		innerWidth
 	);
 	$: tokenPath = linePath(
 		buckets.map((bucket) => bucket.usage.total_tokens),
-		maxTokens
+		maxTokens,
+		innerWidth
 	);
 	$: xTicks = tickIndexes(buckets.length, chartWidth < 520 ? 3 : 5);
 	$: latest = buckets.at(-1);
@@ -35,19 +38,19 @@
 
 	onDestroy(() => observer?.disconnect());
 
-	function x(index: number, count = buckets.length): number {
-		return margin.left + (count <= 1 ? 0 : (index / (count - 1)) * innerWidth);
+	function x(index: number, count = buckets.length, plotWidth = innerWidth): number {
+		return margin.left + (count <= 1 ? 0 : (index / (count - 1)) * plotWidth);
 	}
 
 	function y(value: number, maximum: number): number {
 		return margin.top + innerHeight - (value / maximum) * innerHeight;
 	}
 
-	function linePath(values: number[], maximum: number): string {
+	function linePath(values: number[], maximum: number, plotWidth: number): string {
 		return values
 			.map(
 				(value, index) =>
-					`${index === 0 ? 'M' : 'L'} ${x(index, values.length).toFixed(2)} ${y(value, maximum).toFixed(2)}`
+					`${index === 0 ? 'M' : 'L'} ${x(index, values.length, plotWidth).toFixed(2)} ${y(value, maximum).toFixed(2)}`
 			)
 			.join(' ');
 	}
@@ -104,48 +107,50 @@
 				role="img"
 				aria-label={`Requests and tokens over ${windowLabel.toLowerCase()}`}
 			>
-				{#each [0, 0.25, 0.5, 0.75, 1] as ratio}
+				{#key chartWidth}
+					{#each [0, 0.25, 0.5, 0.75, 1] as ratio}
+						<line
+							class="chart-gridline"
+							x1={margin.left}
+							x2={chartWidth - margin.right}
+							y1={margin.top + innerHeight * ratio}
+							y2={margin.top + innerHeight * ratio}
+						></line>
+						<text
+							class="axis-label request-axis"
+							x={margin.left - 10}
+							y={margin.top + innerHeight * ratio + 4}
+							text-anchor="end">{compact(maxRequests * (1 - ratio))}</text
+						>
+						<text
+							class="axis-label token-axis"
+							x={chartWidth - margin.right + 10}
+							y={margin.top + innerHeight * ratio + 4}>{compact(maxTokens * (1 - ratio))}</text
+						>
+					{/each}
+					<text class="axis-title request-axis" x={margin.left} y={12}>Requests</text>
+					<text class="axis-title token-axis" x={chartWidth - margin.right} y={12} text-anchor="end"
+						>Tokens</text
+					>
 					<line
-						class="chart-gridline"
+						class="chart-baseline"
 						x1={margin.left}
 						x2={chartWidth - margin.right}
-						y1={margin.top + innerHeight * ratio}
-						y2={margin.top + innerHeight * ratio}
+						y1={margin.top + innerHeight}
+						y2={margin.top + innerHeight}
 					></line>
-					<text
-						class="axis-label request-axis"
-						x={margin.left - 10}
-						y={margin.top + innerHeight * ratio + 4}
-						text-anchor="end">{compact(maxRequests * (1 - ratio))}</text
-					>
-					<text
-						class="axis-label token-axis"
-						x={chartWidth - margin.right + 10}
-						y={margin.top + innerHeight * ratio + 4}>{compact(maxTokens * (1 - ratio))}</text
-					>
-				{/each}
-				<text class="axis-title request-axis" x={margin.left} y={12}>Requests</text>
-				<text class="axis-title token-axis" x={chartWidth - margin.right} y={12} text-anchor="end"
-					>Tokens</text
-				>
-				<line
-					class="chart-baseline"
-					x1={margin.left}
-					x2={chartWidth - margin.right}
-					y1={margin.top + innerHeight}
-					y2={margin.top + innerHeight}
-				></line>
-				{#each xTicks as index}
-					<text
-						class="axis-label x-axis"
-						x={x(index)}
-						y={chartHeight - 14}
-						text-anchor={index === 0 ? 'start' : index === buckets.length - 1 ? 'end' : 'middle'}
-						>{timeLabel(buckets[index].start)}</text
-					>
-				{/each}
-				<path class="series-path token-path" d={tokenPath}></path>
-				<path class="series-path request-path" d={requestPath}></path>
+					{#each xTicks as index}
+						<text
+							class="axis-label x-axis"
+							x={x(index)}
+							y={chartHeight - 14}
+							text-anchor={index === 0 ? 'start' : index === buckets.length - 1 ? 'end' : 'middle'}
+							>{timeLabel(buckets[index].start)}</text
+						>
+					{/each}
+					<path class="series-path token-path" d={tokenPath}></path>
+					<path class="series-path request-path" d={requestPath}></path>
+				{/key}
 			</svg>
 		{/if}
 	</div>

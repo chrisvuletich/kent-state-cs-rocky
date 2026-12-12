@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { browser } from '$app/env';
 	import { goto } from '$app/navigation';
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import {
 		analyticsExportUrl,
 		fetchAnalyticsBreakdown,
@@ -88,7 +88,6 @@
 	let selectedRequestId: string | null = null;
 	let selectedRequest: AnalyticsRequestDetail | null = null;
 	let detailLoading = false;
-	let detailDismissed = false;
 	let isLoading = true;
 	let isRefreshing = false;
 	let error: string | null = null;
@@ -145,6 +144,15 @@
 	});
 	$: activeFilterCount = analyticsFilterCount(currentUrlFilterState);
 	$: filtersDirty = appliedFilterSignature !== currentAnalyticsDataSignature;
+	$: liveLabel = error
+		? summary
+			? 'Showing earlier data'
+			: 'Not loaded'
+		: isLoading && !summary
+			? 'Loading'
+			: isRefreshing
+				? 'Refreshing'
+				: 'Live';
 
 	onMount(() => {
 		const initialState = parseAnalyticsFilters(new URLSearchParams(window.location.search));
@@ -182,7 +190,6 @@
 		breakdownRevision += 1;
 		applyUrlState(nextState);
 		appliedFilterSignature = analyticsDataSignature(nextState);
-		detailDismissed = !nextState.requestId;
 		if (analyticsFilterSignature(nextState) !== previousSignature) {
 			await loadAnalytics();
 		} else if (nextState.requestId) {
@@ -261,12 +268,10 @@
 			recent = nextRecent;
 			appliedFilterSignature = analyticsDataSignature();
 			lastUpdated = new Date(nextCurrent.generated_at);
-			if (selectedRequestId) {
-				if (!reviewDirty && !reviewSaving && !detailLoading) {
-					void selectRequest(selectedRequestId, false);
-				}
-			} else if (!detailDismissed && nextRecent.requests[0]) {
-				void selectRequest(nextRecent.requests[0].request_id, false);
+			// A request opens only when someone picks it or the link names it. A refresh
+			// updates an open request in place so reading it is not interrupted.
+			if (selectedRequestId && !reviewDirty && !reviewSaving && !detailLoading) {
+				void selectRequest(selectedRequestId, false, Boolean(selectedRequest));
 			}
 		} catch (caught) {
 			if (revision === loadRevision) {
@@ -287,7 +292,6 @@
 		selectedWindow = windowValue;
 		selectedRequestId = null;
 		selectedRequest = null;
-		detailDismissed = false;
 		await syncUrlState();
 		await loadAnalytics();
 	}
@@ -315,15 +319,16 @@
 		}
 	}
 
-	async function selectRequest(requestId: string, updateUrl = true): Promise<void> {
+	async function selectRequest(requestId: string, updateUrl = true, quiet = false): Promise<void> {
 		if (reviewSaving && updateUrl) return;
 		if (updateUrl && reviewDirty && !canDiscardReview()) return;
 		const revision = ++detailRevision;
 		selectedRequestId = requestId;
-		selectedRequest = null;
-		reviewBaseline = '';
-		detailDismissed = false;
-		detailLoading = true;
+		if (!quiet) {
+			selectedRequest = null;
+			reviewBaseline = '';
+			detailLoading = true;
+		}
 		if (updateUrl) await syncUrlState();
 		try {
 			const detail = await fetchAnalyticsRequest(requestId);
@@ -332,7 +337,7 @@
 				hydrateReview(detail);
 			}
 		} catch (caught) {
-			if (selectedRequestId === requestId && revision === detailRevision) {
+			if (selectedRequestId === requestId && revision === detailRevision && !quiet) {
 				error = caught instanceof Error ? caught.message : 'Unable to load request details.';
 			}
 		} finally {
@@ -371,7 +376,6 @@
 		detailRevision += 1;
 		selectedRequestId = null;
 		selectedRequest = null;
-		detailDismissed = false;
 		exportMessage = null;
 		await syncUrlState();
 		await loadAnalytics();
@@ -386,7 +390,6 @@
 			window: preservedWindow,
 			dimension: preservedDimension
 		});
-		detailDismissed = false;
 		exportMessage = null;
 		await syncUrlState();
 		await loadAnalytics();
@@ -449,7 +452,10 @@
 		const review = detail.review;
 		reviewFlagged = Boolean(review?.flagged);
 		reviewReasons = review?.flag_reasons ? [...review.flag_reasons] : [];
-		reviewStatus = review?.status || 'unreviewed';
+		reviewStatus =
+			review?.status && analyticsReviewStatuses.includes(review.status)
+				? review.status
+				: 'unreviewed';
 		reviewNotes = review?.notes || '';
 		reviewMessage = null;
 		reviewError = null;
@@ -515,18 +521,40 @@
 
 	function closeDetail(): void {
 		if (!canDiscardReview()) return;
+		const closedRequestId = selectedRequestId;
 		detailRevision += 1;
 		selectedRequestId = null;
 		selectedRequest = null;
 		reviewBaseline = '';
-		detailDismissed = true;
+		detailLoading = false;
 		void syncUrlState();
+		// Hand focus back to the row the panel was opened from.
+		void tick().then(() => {
+			const rows = document.querySelectorAll<HTMLElement>('.requests-table-scroll tbody tr');
+			[...rows].find((row) => row.dataset.requestId === closedRequestId)?.focus();
+		});
+	}
+
+	async function openRequest(requestId: string): Promise<void> {
+		await selectRequest(requestId);
+		if (selectedRequestId !== requestId) return;
+		await tick();
+		document.querySelector<HTMLElement>('.analytics-detail-panel .detail-close')?.focus();
 	}
 
 	function handleRequestKey(event: KeyboardEvent, requestId: string): void {
 		if (event.key === 'Enter' || event.key === ' ') {
 			event.preventDefault();
-			void selectRequest(requestId);
+			void openRequest(requestId);
+		} else {
+			handleDetailKey(event);
+		}
+	}
+
+	function handleDetailKey(event: KeyboardEvent): void {
+		if (event.key === 'Escape' && selectedRequestId) {
+			event.preventDefault();
+			closeDetail();
 		}
 	}
 
@@ -598,18 +626,21 @@
 <ViewShell title="Analytics">
 	<div class="analytics-workspace" aria-busy={isLoading}>
 		<div class="analytics-command-bar">
-			<div class="analytics-window-control" aria-label="Analytics time window">
+			<div class="analytics-window-control" role="group" aria-label="Time range">
 				{#each analyticsWindows as windowValue}
 					<button
 						type="button"
 						class:active={selectedWindow === windowValue}
+						aria-pressed={selectedWindow === windowValue}
+						aria-label={`Last ${windowLabels[windowValue]}`}
+						title={`Last ${windowLabels[windowValue]}`}
 						onclick={() => changeWindow(windowValue)}>{windowValue}</button
 					>
 				{/each}
 			</div>
-			<div class="analytics-live-state" class:stale={Boolean(error && summary)} aria-live="polite">
+			<div class="analytics-live-state" class:stale={Boolean(error)} aria-live="polite">
 				<span class="live-dot"></span>
-				<span>{error && summary ? 'Stale data' : isRefreshing ? 'Refreshing' : 'Live'}</span>
+				<span>{liveLabel}</span>
 				<span class="live-divider" aria-hidden="true"></span>
 				<span
 					>Updated {lastUpdated && !Number.isNaN(lastUpdated.getTime())
@@ -617,38 +648,40 @@
 						: '—'}</span
 				>
 			</div>
-			<button
-				class="analytics-refresh"
-				type="button"
-				disabled={isRefreshing}
-				onclick={() => loadAnalytics()}
-			>
-				<svg viewBox="0 0 24 24" aria-hidden="true"
-					><path d="M20 11a8.1 8.1 0 1 0 2 5.3M20 4v7h-7"></path></svg
+			<div class="analytics-actions">
+				<button
+					class="analytics-refresh"
+					type="button"
+					disabled={isRefreshing}
+					onclick={() => loadAnalytics()}
 				>
-				Refresh
-			</button>
-			<button
-				class="analytics-refresh"
-				type="button"
-				disabled={filtersDirty}
-				title={filtersDirty ? 'Apply the changed filters first' : 'Copy this analytics view'}
-				onclick={copyAnalyticsLink}>Copy link</button
-			>
-			<button
-				class="analytics-refresh"
-				type="button"
-				disabled={Boolean(exportLoading) || filtersDirty}
-				onclick={() => downloadExport('json')}
-				>{exportLoading === 'json' ? 'Exporting…' : 'Export JSON'}</button
-			>
-			<button
-				class="analytics-refresh"
-				type="button"
-				disabled={Boolean(exportLoading) || filtersDirty}
-				onclick={() => downloadExport('csv')}
-				>{exportLoading === 'csv' ? 'Exporting…' : 'Export CSV'}</button
-			>
+					<svg viewBox="0 0 24 24" aria-hidden="true"
+						><path d="M20 11a8.1 8.1 0 1 0 2 5.3M20 4v7h-7"></path></svg
+					>
+					Refresh
+				</button>
+				<button
+					class="analytics-refresh"
+					type="button"
+					disabled={filtersDirty}
+					title={filtersDirty ? 'Apply the changed filters first' : 'Copy this analytics view'}
+					onclick={copyAnalyticsLink}>Copy link</button
+				>
+				<button
+					class="analytics-refresh"
+					type="button"
+					disabled={Boolean(exportLoading) || filtersDirty}
+					onclick={() => downloadExport('json')}
+					>{exportLoading === 'json' ? 'Exporting…' : 'Export JSON'}</button
+				>
+				<button
+					class="analytics-refresh"
+					type="button"
+					disabled={Boolean(exportLoading) || filtersDirty}
+					onclick={() => downloadExport('csv')}
+					>{exportLoading === 'csv' ? 'Exporting…' : 'Export CSV'}</button
+				>
+			</div>
 		</div>
 
 		{#if linkMessage || exportMessage}
@@ -663,7 +696,7 @@
 						? 'Changes not applied'
 						: activeFilterCount
 							? `${activeFilterCount} active`
-							: 'All telemetry'}</small
+							: 'None applied'}</small
 				>
 			</summary>
 			<form
@@ -702,7 +735,7 @@
 					><span>Error type</span><input
 						bind:value={errorTypeFilter}
 						maxlength="128"
-						placeholder="rate_limit_exceeded"
+						placeholder="e.g. rate_limit_exceeded"
 					/></label
 				>
 				<label
@@ -737,22 +770,22 @@
 			<section class="analytics-kpis" aria-label="Telemetry overview">
 				<article>
 					<span>API requests</span><strong>{number(summary.requests)}</strong><small
-						>{number(summary.rates.average_requests_per_minute, 2)} avg RPM</small
+						>{number(summary.rates.average_requests_per_minute, 2)} per minute on average</small
 					>
 				</article>
 				<article>
 					<span>Tokens</span><strong class="gold-value">{number(summary.usage.total_tokens)}</strong
-					><small>{number(summary.rates.average_tokens_per_minute, 2)} avg TPM</small>
+					><small>{number(summary.rates.average_tokens_per_minute, 0)} per minute on average</small>
 				</article>
 				<article>
-					<span>Generation success</span><strong class="success-value"
+					<span>Successful responses</span><strong class="success-value"
 						>{percent(summary.success_rate)}</strong
 					><small>{number(summary.generation.outcomes.completed)} completed</small>
 				</article>
 				<article>
-					<span>Generation P95</span><strong>{milliseconds(summary.latency_ms.p95)}</strong><small
-						>{number(summary.generation.inference_dispatches)} dispatched</small
-					>
+					<span>Response time (95th percentile)</span><strong
+						>{milliseconds(summary.latency_ms.p95)}</strong
+					><small>{number(summary.generation.inference_dispatches)} sent to the model</small>
 				</article>
 			</section>
 
@@ -844,7 +877,7 @@
 					tabindex={mobilePanel === 'requests' ? 0 : -1}
 					class:active={mobilePanel === 'requests'}
 					onkeydown={handleTabListKeydown}
-					onclick={() => (mobilePanel = 'requests')}>Review queue</button
+					onclick={() => (mobilePanel = 'requests')}>Requests</button
 				>
 			</div>
 
@@ -863,11 +896,12 @@
 						<h2>Breakdown</h2>
 						<span>{number(breakdown.rows.length)} groups</span>
 					</div>
-					<div class="dimension-tabs" aria-label="Breakdown dimension">
+					<div class="dimension-tabs" role="group" aria-label="Break down by">
 						{#each analyticsDimensions as dimension}
 							<button
 								type="button"
 								class:active={selectedDimension === dimension}
+								aria-pressed={selectedDimension === dimension}
 								onclick={() => changeDimension(dimension)}>{dimensionLabels[dimension]}</button
 							>
 						{/each}
@@ -885,7 +919,13 @@
 							placeholder={`Search ${dimensionLabels[selectedDimension].toLowerCase()}…`}
 						/>
 					</label>
-					<div class="analytics-table-scroll breakdown-table-scroll">
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<div
+						class="analytics-table-scroll breakdown-table-scroll"
+						role="region"
+						aria-label={`Usage by ${dimensionLabels[selectedDimension].toLowerCase()}`}
+						tabindex="0"
+					>
 						<table>
 							<thead
 								><tr
@@ -915,8 +955,13 @@
 					aria-labelledby="analytics-requests-tab"
 				>
 					<div class="panel-heading">
-						<h2>Review queue</h2>
-						<span>{requestListLoading ? 'Refreshing…' : `${number(recent.matched)} in window`}</span
+						<h2>Requests</h2>
+						<span
+							>{requestListLoading
+								? 'Refreshing…'
+								: recent.matched > recent.requests.length
+									? `Newest ${number(recent.requests.length)} of ${number(recent.matched)}`
+									: `${number(recent.matched)} in this time range`}</span
 						>
 					</div>
 					<div class="request-filters">
@@ -939,7 +984,11 @@
 							></label
 						>
 					</div>
-					<div class="analytics-table-scroll requests-table-scroll">
+					<div
+						class="analytics-table-scroll requests-table-scroll"
+						role="region"
+						aria-label="Requests in this time range"
+					>
 						<table>
 							<thead
 								><tr
@@ -955,8 +1004,9 @@
 											class:selected={selectedRequestId === requestRow.request_id}
 											tabindex="0"
 											role="button"
-											aria-label={`Inspect request ${requestRow.request_id}`}
-											onclick={() => selectRequest(requestRow.request_id)}
+											data-request-id={requestRow.request_id}
+											aria-label={`Open request from ${userLabel(requestRow)}, ${dateTime(requestRow.received_at)}`}
+											onclick={() => openRequest(requestRow.request_id)}
 											onkeydown={(event) => handleRequestKey(event, requestRow.request_id)}
 											><td data-label="Time">{dateTime(requestRow.received_at)}</td><td
 												data-label="User"
@@ -981,10 +1031,13 @@
 					</div>
 				</div>
 
-				<aside
+				<div
 					class="analytics-detail-panel"
 					class:open={Boolean(selectedRequestId)}
+					role="dialog"
+					tabindex="-1"
 					aria-label="Request detail"
+					onkeydown={handleDetailKey}
 				>
 					<div class="panel-heading">
 						<h2>Request detail</h2>
@@ -1140,10 +1193,10 @@
 									selectedRequest.response?.output_text ?? selectedRequest.response?.body
 								)}</pre>
 						</div>
-					{:else}<div class="detail-state">
-							Select a request to inspect its recorded content.
+					{:else if selectedRequestId}<div class="detail-state">
+							This request could not be loaded. It may have been removed.
 						</div>{/if}
-				</aside>
+				</div>
 			</section>
 		{/if}
 	</div>

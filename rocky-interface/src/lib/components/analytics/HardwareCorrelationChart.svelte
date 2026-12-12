@@ -151,81 +151,87 @@
 				role="img"
 				aria-label={`GPU utilization, generation speed, and request latency over ${windowLabel.toLowerCase()}`}
 			>
-				{#each [0, 1, 2] as panel}
-					<line
-						class="hardware-grid"
-						x1={margin.left}
-						x2={width - margin.right}
-						y1={margin.top + panel * (panelHeight + panelGap)}
-						y2={margin.top + panel * (panelHeight + panelGap)}
-					></line>
-					<line
-						class="hardware-grid"
-						x1={margin.left}
-						x2={width - margin.right}
-						y1={margin.top + panel * (panelHeight + panelGap) + panelHeight}
-						y2={margin.top + panel * (panelHeight + panelGap) + panelHeight}
-					></line>
-				{/each}
-				<text class="panel-label gpu" x={margin.left} y={12}>GPU / VRAM %</text>
-				<text class="panel-label speed" x={margin.left} y={margin.top + panelHeight + panelGap - 7}
-					>Generation tokens/sec</text
-				>
-				<text
-					class="panel-label latency"
-					x={margin.left}
-					y={margin.top + 2 * (panelHeight + panelGap) - 7}>P95 request latency</text
-				>
-				<text class="axis-value" x={margin.left - 9} y={margin.top + 4} text-anchor="end">100</text>
-				<text
-					class="axis-value"
-					x={margin.left - 9}
-					y={margin.top + panelHeight + 4}
-					text-anchor="end">0</text
-				>
-				<text
-					class="axis-value"
-					x={margin.left - 9}
-					y={margin.top + panelHeight + panelGap + 4}
-					text-anchor="end">{speedMax.toFixed(0)}</text
-				>
-				<text
-					class="axis-value"
-					x={margin.left - 9}
-					y={margin.top + 2 * (panelHeight + panelGap) + 4}
-					text-anchor="end"
-					>{latencyMax >= 1000
-						? `${(latencyMax / 1000).toFixed(1)}s`
-						: `${latencyMax.toFixed(0)}ms`}</text
-				>
-				<path
-					class="hardware-line gpu-line"
-					d={path((row) => row.hardware.gpu_utilization_percent.average, 100, 0)}
-				></path>
-				<path
-					class="hardware-line vram-line"
-					d={path((row) => row.hardware.gpu_memory_percent.average, 100, 0)}
-				></path>
-				<path
-					class="hardware-line speed-line"
-					d={path((row) => row.workload.generation_tokens_per_second, speedMax, 1)}
-				></path>
-				<path
-					class="hardware-line latency-line"
-					d={path((row) => row.workload.p95_latency_ms, latencyMax, 2)}
-				></path>
-				{#each ticks as index}
+				{#key width}
+					{#each [0, 1, 2] as panel}
+						<line
+							class="hardware-grid"
+							x1={margin.left}
+							x2={width - margin.right}
+							y1={margin.top + panel * (panelHeight + panelGap)}
+							y2={margin.top + panel * (panelHeight + panelGap)}
+						></line>
+						<line
+							class="hardware-grid"
+							x1={margin.left}
+							x2={width - margin.right}
+							y1={margin.top + panel * (panelHeight + panelGap) + panelHeight}
+							y2={margin.top + panel * (panelHeight + panelGap) + panelHeight}
+						></line>
+					{/each}
+					<text class="panel-label gpu" x={margin.left} y={12}>GPU / VRAM %</text>
 					<text
-						class="axis-value x"
-						x={x(index)}
-						y={height - 12}
-						text-anchor={index === 0
-							? 'start'
-							: index === data.buckets.length - 1
-								? 'end'
-								: 'middle'}>{timeLabel(data.buckets[index].start)}</text
+						class="panel-label speed"
+						x={margin.left}
+						y={margin.top + panelHeight + panelGap - 7}>Generation tokens/sec</text
 					>
-				{/each}
+					<text
+						class="panel-label latency"
+						x={margin.left}
+						y={margin.top + 2 * (panelHeight + panelGap) - 7}>P95 request latency</text
+					>
+					<text class="axis-value" x={margin.left - 9} y={margin.top + 4} text-anchor="end"
+						>100</text
+					>
+					<text
+						class="axis-value"
+						x={margin.left - 9}
+						y={margin.top + panelHeight + 4}
+						text-anchor="end">0</text
+					>
+					<text
+						class="axis-value"
+						x={margin.left - 9}
+						y={margin.top + panelHeight + panelGap + 4}
+						text-anchor="end">{speedMax.toFixed(0)}</text
+					>
+					<text
+						class="axis-value"
+						x={margin.left - 9}
+						y={margin.top + 2 * (panelHeight + panelGap) + 4}
+						text-anchor="end"
+						>{latencyMax >= 1000
+							? `${(latencyMax / 1000).toFixed(1)}s`
+							: `${latencyMax.toFixed(0)}ms`}</text
+					>
+					<path
+						class="hardware-line gpu-line"
+						d={path((row) => row.hardware.gpu_utilization_percent.average, 100, 0)}
+					></path>
+					<path
+						class="hardware-line vram-line"
+						d={path((row) => row.hardware.gpu_memory_percent.average, 100, 0)}
+					></path>
+					<path
+						class="hardware-line speed-line"
+						d={path((row) => row.workload.generation_tokens_per_second, speedMax, 1)}
+					></path>
+					<path
+						class="hardware-line latency-line"
+						d={path((row) => row.workload.p95_latency_ms, latencyMax, 2)}
+					></path>
+					{#each ticks as index}
+						<text
+							class="axis-value x"
+							x={x(index)}
+							y={height - 12}
+							text-anchor={index === 0
+								? 'start'
+								: index === data.buckets.length - 1
+									? 'end'
+									: 'middle'}>{timeLabel(data.buckets[index].start)}</text
+						>
+					{/each}
+				{/key}
 			</svg>
 		{/if}
 	</div>
