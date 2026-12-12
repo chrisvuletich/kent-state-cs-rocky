@@ -187,19 +187,19 @@ Every admitted stream whose provider opens successfully:
 
 A stream that expires or is cancelled while still waiting has not started
 inference, so it may contain one terminal `error` or `cancelled` event without a
-preceding `started` event. The same single-terminal form is used when a queued
-stream is admitted but its provider connection fails after response headers
+preceding `started` event. The same single-terminal form is used when any
+admitted stream's provider connection fails after response headers
 were committed and before `started` can be emitted. Rocky accepts these bounded
 pre-start exceptions and translates them to the existing public terminal error
 without emitting `response.completed`.
 
 Ollama's newline-delimited stream is decoded incrementally with a 1 MiB line
 limit and 16 MiB total limit. UTF-8 and JSON are strict, raw reasoning text is
-discarded, and only allowlisted final telemetry is retained. Upstream failures
-on an immediately admitted request before Granite starts its response remain
-JSON errors with their real status. A failure after response commit, including
-one encountered after queue admission, becomes a terminal sanitized `error`
-event.
+discarded, and only allowlisted final telemetry is retained. Validation and
+immediate capacity rejections remain JSON errors with their real status.
+Granite sends an initial blank line before connecting to Ollama, even when
+no queue wait is needed. A provider failure or total generation timeout then
+becomes a terminal sanitized `error` event, not a change in HTTP status.
 
 If the downstream connection closes, Granite closes the Ollama response and
 releases its inference slot. No `cancelled` event can be delivered over a

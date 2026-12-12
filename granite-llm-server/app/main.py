@@ -1,7 +1,6 @@
 import secrets
 from pathlib import Path
-from queue import Empty, Full, Queue
-from threading import Event, Thread
+from contextlib import closing
 
 from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, request
@@ -16,6 +15,7 @@ load_dotenv(SERVICE_ROOT / ".env.local", override=True)
 
 from app.ollama_client import (
     OLLAMA_TIMEOUT_SECONDS,
+    STREAM_STARTED,
     OllamaCallError,
     call_ollama_chat,
     call_ollama_chat_stream,
@@ -250,68 +250,20 @@ def end_admitted_inference(ticket):
         ticket.release()
 
 
-def iter_upstream_with_heartbeats(upstream, heartbeat_seconds):
-    """Consume a blocking Ollama iterator while keeping Granite's stream alive."""
-    pending = Queue(maxsize=1)
-    stopped = Event()
-
-    def publish(item):
-        while not stopped.is_set():
-            try:
-                pending.put(item, timeout=min(heartbeat_seconds, 0.1))
-                return True
-            except Full:
-                continue
-        return False
-
-    def consume_upstream():
-        try:
-            for text in upstream:
-                if not publish(("delta", text)):
-                    return
-        except BaseException as error:
-            publish(("error", error))
-        else:
-            publish(("completed", None))
-
-    Thread(
-        target=consume_upstream,
-        name="granite-ollama-stream-reader",
-        daemon=True,
-    ).start()
-
-    try:
-        while True:
-            try:
-                item_type, value = pending.get(timeout=heartbeat_seconds)
-            except Empty:
-                yield None
-                continue
-
-            if item_type == "delta":
-                yield value
-                continue
-            if item_type == "error":
-                raise value
-            return
-    finally:
-        stopped.set()
-
-
 def iter_stream_events(model, upstream, reasoning, heartbeat_seconds, ticket):
-    yield encode_stream_event({
-        "type": "started",
-        "model": model,
-    })
+    with closing(upstream.events(heartbeat_seconds)) as events:
+        yield from encode_provider_events(events, model, upstream, reasoning, ticket)
+
+
+def encode_provider_events(events, model, upstream, reasoning, ticket):
     try:
-        for text in iter_upstream_with_heartbeats(upstream, heartbeat_seconds):
-            if text is None:
+        for event in events:
+            if event is None:
                 yield "\n"
-                continue
-            yield encode_stream_event({
-                "type": "delta",
-                "text": text,
-            })
+            elif event is STREAM_STARTED:
+                yield encode_stream_event({"type": "started", "model": model})
+            else:
+                yield encode_stream_event({"type": "delta", "text": event})
     except OllamaCallError as error:
         yield encode_stream_event({
             "type": "error",
@@ -340,39 +292,6 @@ def iter_stream_events(model, upstream, reasoning, heartbeat_seconds, ticket):
 
 
 class GraniteStreamBody:
-    """Own one upstream stream and its inference-capacity reservation."""
-
-    def __init__(self, model, upstream, reasoning, ticket, heartbeat_seconds):
-        self.model = model
-        self.upstream = upstream
-        self.reasoning = reasoning
-        self.ticket = ticket
-        self.heartbeat_seconds = heartbeat_seconds
-        self.closed = False
-
-    def close(self):
-        if self.closed:
-            return
-        self.closed = True
-        try:
-            self.upstream.close()
-        finally:
-            end_admitted_inference(self.ticket)
-
-    def __iter__(self):
-        try:
-            yield from iter_stream_events(
-                self.model,
-                self.upstream,
-                self.reasoning,
-                self.heartbeat_seconds,
-                self.ticket,
-            )
-        finally:
-            self.close()
-
-
-class QueuedGraniteStreamBody:
     """Keep a waiting stream alive and acquire Ollama only after admission."""
 
     def __init__(
@@ -383,6 +302,7 @@ class QueuedGraniteStreamBody:
         think,
         reasoning,
         ticket,
+        admission_status,
         heartbeat_seconds,
         tool_options=None,
     ):
@@ -394,7 +314,8 @@ class QueuedGraniteStreamBody:
         self.reasoning = reasoning
         self.ticket = ticket
         self.heartbeat_seconds = heartbeat_seconds
-        self.upstream = None
+        self.admission_status = admission_status
+        self.events = None
         self.inference_started = False
         self.closed = False
 
@@ -403,14 +324,13 @@ class QueuedGraniteStreamBody:
             return
         self.closed = True
         try:
-            if self.upstream is not None:
-                self.upstream.close()
+            if self.events is not None:
+                self.events.close()
         finally:
             if self.inference_started:
                 end_admitted_inference(self.ticket)
             else:
-                # Exactly one succeeds: cancel while waiting, or release if the
-                # ticket was admitted between the last heartbeat and closure.
+                # A waiting ticket may become admitted just as its client leaves.
                 self.ticket.cancel()
                 self.ticket.release()
 
@@ -422,14 +342,11 @@ class QueuedGraniteStreamBody:
             # Commit the private response immediately without adding a new
             # protocol event. Rocky ignores blank NDJSON framing lines.
             yield "\n"
-            admission_status = self.ticket.wait(
-                poll_seconds=self.heartbeat_seconds
-            )
+            admission_status = self.admission_status
             while admission_status == WAITING:
-                yield "\n"
-                admission_status = self.ticket.wait(
-                    poll_seconds=self.heartbeat_seconds
-                )
+                admission_status = self.ticket.wait(poll_seconds=self.heartbeat_seconds)
+                if admission_status == WAITING:
+                    yield "\n"
 
             if admission_status == CANCELLED:
                 yield encode_stream_event({
@@ -448,7 +365,7 @@ class QueuedGraniteStreamBody:
             try:
                 begin_admitted_inference(self.ticket)
                 self.inference_started = True
-                self.upstream = call_ollama_chat_stream(
+                upstream = call_ollama_chat_stream(
                     self.model,
                     self.messages,
                     self.options,
@@ -474,13 +391,14 @@ class QueuedGraniteStreamBody:
                 })
                 return
 
-            yield from iter_stream_events(
+            self.events = iter_stream_events(
                 self.model,
-                self.upstream,
+                upstream,
                 self.reasoning,
                 self.heartbeat_seconds,
                 self.ticket,
             )
+            yield from self.events
         finally:
             self.close()
 
@@ -616,54 +534,15 @@ def generate():
 
     ticket = INFERENCE_QUEUE.request_slot(len(raw_request_body))
     admission_status = ticket.wait(poll_seconds=0) if stream else ticket.wait()
+    if stream and admission_status in (ADMITTED, WAITING):
+        return granite_stream_response(GraniteStreamBody(
+            model, messages, options, think, reasoning, ticket,
+            admission_status, QUEUE_HEARTBEAT_SECONDS, tool_options,
+        ))
     if admission_status != ADMITTED:
-        if stream and admission_status == WAITING:
-            return granite_stream_response(QueuedGraniteStreamBody(
-                model,
-                messages,
-                options,
-                think,
-                reasoning,
-                ticket,
-                QUEUE_HEARTBEAT_SECONDS,
-                tool_options,
-            ))
         return queue_busy_response(admission_status, ticket)
 
     begin_admitted_inference(ticket)
-    if stream:
-        try:
-            ollama_stream = call_ollama_chat_stream(
-                model,
-                messages,
-                options,
-                think,
-                **tool_options,
-            )
-        except OllamaCallError as error:
-            end_admitted_inference(ticket)
-            details = model_error_details(error.kind)
-            return jsonify({
-                "error": details,
-                "telemetry": generation_telemetry(ticket, error.telemetry),
-            }), 504 if error.kind == "timeout" else 502
-        except Exception:
-            end_admitted_inference(ticket)
-            app.logger.error("Unexpected Ollama streaming client failure.")
-            return jsonify({
-                "error": model_error_details("model_error"),
-                "telemetry": generation_telemetry(ticket),
-            }), 502
-
-        stream_body = GraniteStreamBody(
-            model,
-            ollama_stream,
-            reasoning,
-            ticket,
-            QUEUE_HEARTBEAT_SECONDS,
-        )
-        return granite_stream_response(stream_body)
-
     try:
         ollama_result = call_ollama_chat(model, messages, options, think, **tool_options)
     except OllamaCallError as error:

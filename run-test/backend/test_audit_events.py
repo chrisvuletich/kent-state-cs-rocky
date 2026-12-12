@@ -60,7 +60,7 @@ class AuditEventTests(BackendTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(list(main.api_keys.find({"course_id": 1})), [])
         event = self._events("course-deleted")[-1]
-        self.assertEqual((event.get("meta") or {}).get("changes", {}).get("deleted_keys"), len(existing_keys))
+        self.assertEqual((event.get("meta") or {}).get("changes", {}).get("keys_invalidated"), len(existing_keys))
 
     def test_account_deactivation_suspends_owned_api_keys(self):
         student_id = self.seeded_user_ids["student.local@kent.edu"]

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import sys
+from contextlib import closing
 from pathlib import Path
 
 from rocky_tools.doctor import RockyDoctor
@@ -99,21 +99,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Additional environment file to load. May be supplied more than once.",
     )
-    counts = commands.add_parser(
+    inspection = argparse.ArgumentParser(add_help=False)
+    inspection.add_argument("--env-file", action="append", default=[], type=Path,
+                            help="Additional environment file (repeatable).")
+    inspection.add_argument("--database", help="Override ROCKY_DB_NAME for a restore check.")
+    commands.add_parser(
         "database-counts",
+        parents=[inspection],
         help="Print read-only document counts for backup and restore verification.",
     )
-    counts.add_argument(
-        "--env-file",
-        action="append",
-        default=[],
-        type=Path,
-        help="Additional environment file to load. May be supplied more than once.",
+    commands.add_parser(
+        "check-data", parents=[inspection],
+        help="Inspect MongoDB consistency and indexes without making changes.",
     )
-    counts.add_argument(
-        "--database",
-        help="Override ROCKY_DB_NAME, for example when checking a temporary restore.",
-    )
+    commands.add_parser("check-audit", parents=[inspection], help="Count undelivered audit records.")
+    repair = commands.add_parser("repair-audit", parents=[inspection],
+                                 help="Retry delivery of pending audit records (dry run by default).")
+    repair.add_argument("--apply", action="store_true", help="Deliver and clear verified events.")
     return parser
 
 
@@ -204,7 +206,7 @@ def run_purge_requests(args: argparse.Namespace) -> int:
     return 0
 
 
-def run_database_counts(args: argparse.Namespace) -> int:
+def run_inspection(args: argparse.Namespace) -> int:
     if not load_command_environment(args.env_file):
         return 2
 
@@ -216,25 +218,48 @@ def run_database_counts(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        os.environ["ROCKY_DB_NAME"] = database_override
 
     if str(BACKEND_DIR) not in sys.path:
         sys.path.insert(0, str(BACKEND_DIR))
     try:
         from backend.config import get_settings
-        from backend.storage import build_collections
+        from backend.storage import collections_from_db, inspection_client
 
-        settings = get_settings()
-        collections = build_collections(settings)
-        counts = collect_database_counts(collections)
+        settings = get_settings(load_files=False)
+        name = database_override or settings.db_name
+        if args.command != "database-counts" and settings.db_backend != "mongodb":
+            print(f"FAIL  {args.command} requires MongoDB.", file=sys.stderr)
+            return 2
+        with closing(inspection_client(settings)) as client:
+            db = client[name]
+            if not db.list_collection_names():
+                print("FAIL  No collections found; verify database selection.", file=sys.stderr)
+                return 2
+            if args.command in ("check-audit", "repair-audit"):
+                from backend.route_handlers.audit import audit_backlog
+
+                apply = args.command == "repair-audit" and args.apply
+                print("Pending events after replay:" if apply else "Pending events (read-only):")
+                report = audit_backlog(db, apply=apply)
+                for collection, count in report.items():
+                    print(f"{collection}: {count}")
+                return int(any(report.values()))
+            if args.command == "check-data":
+                from rocky_tools.data_check import inspect_data
+
+                report = inspect_data(db)
+                for label, count in sorted(report.items()):
+                    print(f"{label:<40} {count:>10,}")
+                return int(any(report.values()))
+            counts = collect_database_counts(collections_from_db(db))
     except Exception as error:
         print(
-            f"FAIL  database counts: {type(error).__name__}: {error}",
+            f"FAIL  {args.command}: {type(error).__name__}",
             file=sys.stderr,
         )
-        return 1
+        return 2
 
-    print(f"Database: {settings.db_name}")
+    print(f"Database: {name}")
     print(f"Backend: {settings.db_backend}")
     for line in render_database_counts(counts):
         print(line)
@@ -248,8 +273,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_doctor(args)
     if args.command == "purge-requests":
         return run_purge_requests(args)
-    if args.command == "database-counts":
-        return run_database_counts(args)
+    if args.command in {"database-counts", "check-data", "check-audit", "repair-audit"}:
+        return run_inspection(args)
     return 2
 
 

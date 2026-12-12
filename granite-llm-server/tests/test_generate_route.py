@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import json
@@ -7,7 +8,9 @@ import time
 import unittest
 from unittest.mock import Mock, call, patch
 
-import requests
+import httpx
+
+from provider_fixture import ProviderResponse, make_ollama_response
 
 import app.main as granite_main
 from app.inference_queue import (
@@ -32,10 +35,6 @@ from rocky_common.reasoning import QWEN4_MODEL
 def encode_json(payload):
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
                       allow_nan=False).encode("utf-8")
-
-
-def make_ollama_response(payload):
-    return Mock(content=encode_json(payload), status_code=200)
 
 
 def granite_payload(text="Hello"):
@@ -138,6 +137,13 @@ class FakeOllamaStream:
         self.failure = failure
         self.close_calls = 0
 
+    def events(self, heartbeat_seconds):
+        try:
+            yield granite_main.STREAM_STARTED
+            yield from self
+        finally:
+            self.close()
+
     def __iter__(self):
         for delta in self.deltas:
             yield delta
@@ -161,9 +167,9 @@ class TestGenerateRoute(unittest.TestCase):
                 frames = [{"message": {"content": "", "tool_calls": [{"function": fn}]}, "done": False}] * count
                 frames.append({"message": {"content": ""}, "done": True, "done_reason": reason})
                 provider = make_ollama_response({})
-                provider.iter_content.return_value = [encode_json(frame) + b"\n" for frame in frames]
+                provider.chunks = [encode_json(frame) + b"\n" for frame in frames]
                 with (patch.object(granite_main, "ENABLE_STREAMING", True),
-                      patch("app.ollama_client.requests.post", return_value=provider) as post):
+                      patch("app.ollama_client.httpx.AsyncClient.stream", return_value=provider) as post):
                     result = self.client.post("/generate", buffered=True, json={
                         **granite_payload(), "model": QWEN4_MODEL, "stream": True, "tools": [tool],
                         "parallel_tool_calls": parallel})
@@ -172,7 +178,7 @@ class TestGenerateRoute(unittest.TestCase):
                 self.assertEqual([e["type"] for e in events], ["started", terminal])
                 if terminal == "completed":
                     self.assertEqual(events[-1]["tool_calls"], [] if reason == "length" else [{"function": fn}] * count)
-                self.assertEqual(json.loads(post.call_args.kwargs["data"])["tools"][0]["function"]["name"], "lookup")
+                self.assertEqual(json.loads(post.call_args.kwargs["content"])["tools"][0]["function"]["name"], "lookup")
 
 
     @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
@@ -181,11 +187,11 @@ class TestGenerateRoute(unittest.TestCase):
         result = {"type": "function_call_output", "call_id": "call_x", "output": "MAPLE-731"}
         body = {**granite_payload(), "model": QWEN4_MODEL}
         body["input"].extend([call, result])
-        with patch("app.ollama_client.requests.post", return_value=make_ollama_response({
+        with patch("app.ollama_client.httpx.AsyncClient.stream", return_value=make_ollama_response({
                 "done": True, "done_reason": "stop", "message": {"content": "MAPLE-731"}})) as post:
             response = self.client.post("/generate", json=body)
             self.assertEqual(response.status_code, 200)
-            native = json.loads(post.call_args.kwargs["data"])
+            native = json.loads(post.call_args.kwargs["content"])
             self.assertNotIn("tools", native)
             self.assertEqual(native["messages"][1:], [
                 {"role": "assistant", "content": "", "tool_calls": [{"id": "call_x", "function": {
@@ -204,10 +210,10 @@ class TestGenerateRoute(unittest.TestCase):
             with self.subTest(calls=calls, stop=stop):
                 provider = make_ollama_response({"done": True, "done_reason": stop, "message": {
                     "content": "", "thinking": "private trace", "tool_calls": calls}})
-                with patch("app.ollama_client.requests.post", return_value=provider) as post:
+                with patch("app.ollama_client.httpx.AsyncClient.stream", return_value=provider) as post:
                     result = self.client.post("/generate", json=payload)
                 self.assertEqual(result.status_code, status)
-                self.assertEqual(json.loads(post.call_args.kwargs["data"])["tools"], [
+                self.assertEqual(json.loads(post.call_args.kwargs["content"])["tools"], [
                     {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}])
                 self.assertNotIn("private trace", result.get_data(as_text=True))
                 if status == 200:
@@ -219,11 +225,12 @@ class TestGenerateRoute(unittest.TestCase):
         flask_app.config["TESTING"] = True
         self.client = flask_app.test_client()
 
-    @patch("app.ollama_client.requests.post")
+    @patch("app.ollama_client.httpx.AsyncClient.stream")
     def test_generate_requires_configured_internal_token(self, mock_post):
         with patch.object(granite_main, "GRANITE_AUTH_TOKEN", "synthetic-granite-token"):
             rejected = self.client.post("/generate", json=granite_payload())
             mock_post.return_value = make_ollama_response({
+                "done": True,
                 "message": {"content": "Authenticated"}
             })
             accepted = self.client.post(
@@ -804,29 +811,24 @@ class TestGenerateRoute(unittest.TestCase):
         self.assertEqual(upstream.close_calls, 1)
 
     def test_active_stream_emits_heartbeats_while_ollama_is_silent(self):
-        release_upstream = threading.Event()
+        release = asyncio.Event()
 
-        class SilentOllamaStream(FakeOllamaStream):
-            def __iter__(self):
-                if not release_upstream.wait(timeout=1):
-                    raise RuntimeError("test did not release upstream")
-                yield "Answer"
+        class SilentResponse(ProviderResponse):
+            async def aiter_bytes(self):
+                await release.wait()
+                yield b'{"message":{"content":"Answer"},"done":true}\n'
 
-        upstream = SilentOllamaStream(thinking_present=True)
-        _queue, ticket = make_admission()
-        body = granite_main.iter_stream_events(
-            "gemma4:latest",
-            upstream,
-            {"effort": "medium", "summary": "detailed"},
-            0.01,
-            ticket,
-        )
+        provider = SilentResponse()
+        upstream = granite_main.call_ollama_chat_stream("gemma4:latest", [])
+        _, ticket = make_admission()
+        body = granite_main.iter_stream_events("gemma4:latest", upstream, None, 0.01, ticket)
+        with patch.object(httpx.AsyncClient, "stream", return_value=provider):
+            started = json.loads(next(body))
+            heartbeat = next(body)
+            release.set()
+            remaining = [json.loads(line) for line in body if line.strip()]
 
-        started = json.loads(next(body))
-        heartbeat = next(body)
-        release_upstream.set()
-        remaining = [json.loads(line) for line in body if line.strip()]
-
+        self.assertEqual(provider.close_calls, 1)
         self.assertEqual(started, {
             "type": "started",
             "model": "gemma4:latest",
@@ -1122,7 +1124,7 @@ class TestGenerateRoute(unittest.TestCase):
         self.assertEqual(events[-1]["telemetry"]["queue"]["status"], "not_queued")
         self.assertEqual(upstream.close_calls, 1)
 
-    def test_generate_stream_returns_json_for_pre_stream_timeout(self):
+    def test_provider_start_timeout_after_heartbeat_is_terminal_event(self):
         payload = granite_payload()
         payload["stream"] = True
         telemetry = {
@@ -1143,11 +1145,14 @@ class TestGenerateRoute(unittest.TestCase):
             patch.object(granite_main, "begin_inference") as begin,
             patch.object(granite_main, "end_inference") as end,
         ):
-            response = self.client.post("/generate", json=payload)
+            response = self.client.post("/generate", json=payload, buffered=True)
 
-        self.assertEqual(response.status_code, 504)
-        self.assertEqual(response.get_json()["error"]["type"], "model_timeout")
-        response_telemetry = response.get_json()["telemetry"]
+        self.assertEqual(response.status_code, 200)
+        events = decode_ndjson(response)
+        validate_stream(events)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["error"]["type"], "model_timeout")
+        response_telemetry = events[0]["telemetry"]
         self.assertEqual(
             {key: value for key, value in response_telemetry.items() if key != "queue"},
             telemetry,
@@ -1200,16 +1205,16 @@ class TestGenerateRoute(unittest.TestCase):
                     msg = {"content": "BLUE", "thinking": "" if native is False else "private marker"}
                     frame = {"message": msg, "done": True, "done_reason": "stop"}
                     provider = make_ollama_response(frame)
-                    provider.iter_content.return_value = [encode_json(frame) + b"\n"]
+                    provider.chunks = [encode_json(frame) + b"\n"]
                     with (
                         patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL}),
                         patch.object(granite_main, "DEFAULT_REASONING_EFFORT", "medium"),
                         patch.object(granite_main, "ENABLE_STREAMING", True),
-                        patch("app.ollama_client.requests.post", return_value=provider) as post,
+                        patch("app.ollama_client.httpx.AsyncClient.stream", return_value=provider) as post,
                     ):
                         result = self.client.post("/generate", json=payload, buffered=True)
                     self.assertEqual(result.status_code, 200)
-                    outbound = json.loads(post.call_args.kwargs["data"])
+                    outbound = json.loads(post.call_args.kwargs["content"])
                     self.assertEqual(outbound["think"], native)
                     self.assertEqual(outbound["options"]["num_ctx"], granite_main.MAX_CONTEXT_TOKENS)
                     self.assertEqual(outbound["options"]["num_predict"], granite_main.MAX_OUTPUT_TOKENS)
@@ -1242,6 +1247,8 @@ class TestGenerateRoute(unittest.TestCase):
                 json=payload,
                 buffered=False,
             )
+            self.assertEqual(next(response.response), b"\n")
+            self.assertEqual(json.loads(next(response.response))["type"], "started")
             self.assertEqual(upstream.close_calls, 0)
             ticket.release.assert_not_called()
             end.assert_not_called()
@@ -1253,28 +1260,22 @@ class TestGenerateRoute(unittest.TestCase):
         self.assertEqual(upstream.close_calls, 1)
 
     def test_stream_cleanup_releases_capacity_even_if_upstream_close_fails(self):
-        upstream = Mock()
-        upstream.close.side_effect = RuntimeError("close failed")
-        ticket = Mock()
-        body = granite_main.GraniteStreamBody(
-            "gemma4:latest",
-            upstream,
-            None,
-            ticket,
-            0.1,
-        )
-
-        with (
-            patch.object(granite_main, "end_inference") as end,
-            self.assertRaisesRegex(RuntimeError, "close failed"),
-        ):
-            body.close()
-
+        upstream = FakeOllamaStream(["unused"])
+        upstream.close = Mock(side_effect=RuntimeError("close failed"))
+        queue, ticket = make_admission()
+        with (patch.object(granite_main, "call_ollama_chat_stream", return_value=upstream),
+              patch.object(granite_main, "end_inference") as end,
+              patch.object(granite_main, "begin_inference")):
+            body = granite_main.GraniteStreamBody("model", [], {}, None, None, ticket, ADMITTED, 1)
+            frames = iter(body)
+            next(frames)
+            next(frames)
+            with self.assertRaisesRegex(RuntimeError, "close failed"):
+                body.close()
+            frames.close()
         end.assert_called_once()
         ticket.release.assert_called_once_with()
-        body.close()
         upstream.close.assert_called_once()
-        ticket.release.assert_called_once_with()
 
     def test_ready_checks_ollama_and_configured_model(self):
         with (
@@ -1372,12 +1373,13 @@ class TestGenerateRoute(unittest.TestCase):
         check.assert_called_once()
 
     @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
-    @patch("app.ollama_client.requests.post")
+    @patch("app.ollama_client.httpx.AsyncClient.stream")
     def test_generate_sends_exact_payload_to_ollama_with_reasoning(
         self,
         mock_post
     ):
         mock_response = make_ollama_response({
+            "done": True,
             "model": QWEN4_MODEL,
             "done_reason": "stop",
             "prompt_eval_count": 12,
@@ -1492,7 +1494,7 @@ class TestGenerateRoute(unittest.TestCase):
         mock_post.assert_called_once()
 
         _, keyword_arguments = mock_post.call_args
-        actual_request_body = keyword_arguments["data"]
+        actual_request_body = keyword_arguments["content"]
         actual_ollama_payload = json.loads(actual_request_body)
 
         self.assertEqual(
@@ -1509,7 +1511,7 @@ class TestGenerateRoute(unittest.TestCase):
         )
         self.assertEqual(
             keyword_arguments["headers"],
-            {"Content-Type": "application/json"},
+            {"Content-Type": "application/json", "Accept-Encoding": "identity"},
         )
 
         # "think" belongs at the top level, not in options.
@@ -1524,12 +1526,13 @@ class TestGenerateRoute(unittest.TestCase):
             actual_ollama_payload
         )
 
-    @patch("app.ollama_client.requests.post")
+    @patch("app.ollama_client.httpx.AsyncClient.stream")
     def test_generate_applies_safe_defaults_when_options_are_not_provided(
         self,
         mock_post
     ):
         mock_response = make_ollama_response({
+            "done": True,
             "message": {
                 "content": "Fake Ollama response"
             }
@@ -1590,14 +1593,14 @@ class TestGenerateRoute(unittest.TestCase):
         mock_post.assert_called_once()
 
         _, keyword_arguments = mock_post.call_args
-        actual_ollama_payload = json.loads(keyword_arguments["data"])
+        actual_ollama_payload = json.loads(keyword_arguments["content"])
 
         self.assertEqual(
             actual_ollama_payload,
             expected_ollama_payload
         )
 
-    @patch("app.ollama_client.requests.post")
+    @patch("app.ollama_client.httpx.AsyncClient.stream")
     def test_generate_returns_400_and_does_not_call_ollama_when_option_validation_fails(
         self,
         mock_post
@@ -1638,7 +1641,7 @@ class TestGenerateRoute(unittest.TestCase):
 
         mock_post.assert_not_called()
 
-    @patch("app.ollama_client.requests.post")
+    @patch("app.ollama_client.httpx.AsyncClient.stream")
     @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
     def test_generate_returns_400_and_does_not_call_ollama_for_invalid_reasoning(
         self,
@@ -1682,13 +1685,14 @@ class TestGenerateRoute(unittest.TestCase):
 
         mock_post.assert_not_called()
 
-    @patch("app.ollama_client.requests.post")
+    @patch("app.ollama_client.httpx.AsyncClient.stream")
     @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
     def test_generate_accepts_answer_without_private_thinking(
         self,
         mock_post
     ):
         mock_response = make_ollama_response({
+            "done": True,
             "message": {
                 "content": "Answer without a thinking field"
             }
@@ -1731,9 +1735,9 @@ class TestGenerateRoute(unittest.TestCase):
 
         mock_post.assert_called_once()
 
-    @patch("app.ollama_client.requests.post")
+    @patch("app.ollama_client.httpx.AsyncClient.stream")
     def test_generate_returns_sanitized_timeout_with_byte_counts(self, mock_post):
-        mock_post.side_effect = requests.Timeout("private timeout details")
+        mock_post.side_effect = httpx.ReadTimeout("private timeout details")
 
         response = self.client.post("/generate", json=granite_payload())
 
@@ -1744,11 +1748,12 @@ class TestGenerateRoute(unittest.TestCase):
         self.assertEqual(data["telemetry"]["model_output_bytes"], 0)
         self.assertNotIn("private timeout details", response.get_data(as_text=True))
 
-    @patch("app.ollama_client.requests.post")
+    @patch("app.ollama_client.httpx.AsyncClient.stream")
     def test_generate_rejects_non_string_or_empty_model_output(self, mock_post):
         for output in (None, "   "):
             with self.subTest(output=output):
                 mock_post.return_value = make_ollama_response({
+                    "done": True,
                     "message": {"content": output},
                 })
                 response = self.client.post("/generate", json=granite_payload())
@@ -1769,13 +1774,13 @@ class TestGenerateRoute(unittest.TestCase):
                         "eval_count": 300,
                     }
                     provider = make_ollama_response(provider_payload)
-                    provider.iter_content.return_value = [encode_json(provider_payload) + b"\n"]
+                    provider.chunks = [encode_json(provider_payload) + b"\n"]
                     payload = {**granite_payload(), "stream": streaming, "max_output_tokens": 300}
                     queue, ticket = make_admission()
                     with (
                         patch.object(granite_main, "ENABLE_STREAMING", True),
                         patch.object(granite_main, "INFERENCE_QUEUE", queue),
-                        patch("app.ollama_client.requests.post", return_value=provider) as post,
+                        patch("app.ollama_client.httpx.AsyncClient.stream", return_value=provider) as post,
                     ):
                         response = self.client.post("/generate", json=payload, buffered=True)
                     self.assertEqual(response.status_code, 200)
@@ -1790,7 +1795,7 @@ class TestGenerateRoute(unittest.TestCase):
                         self.assertEqual(data["output_text"], text)
                     self.assertNotIn("private reasoning", response.get_data(as_text=True))
                     post.assert_called_once()
-                    self.assertEqual(json.loads(post.call_args.kwargs["data"])["options"]["num_predict"], 300)
+                    self.assertEqual(json.loads(post.call_args.kwargs["content"])["options"]["num_predict"], 300)
                     ticket.release.assert_called_once()
 
     @patch.dict(os.environ, {"OLLAMA_MODEL": QWEN4_MODEL})
@@ -1801,10 +1806,10 @@ class TestGenerateRoute(unittest.TestCase):
                     "message": {"content": ""}, "done": True, "done_reason": "length",
                 }
                 provider = make_ollama_response(provider_payload)
-                provider.iter_content.return_value = [encode_json(provider_payload) + b"\n"]
+                provider.chunks = [encode_json(provider_payload) + b"\n"]
                 with (
                     patch.object(granite_main, "ENABLE_STREAMING", True),
-                    patch("app.ollama_client.requests.post", return_value=provider),
+                    patch("app.ollama_client.httpx.AsyncClient.stream", return_value=provider),
                 ):
                     response = self.client.post("/generate", json={
                         **granite_payload(), "stream": streaming,
@@ -1816,7 +1821,7 @@ class TestGenerateRoute(unittest.TestCase):
                 else:
                     self.assertEqual(response.get_json()["output_text"], "")
 
-    @patch("app.ollama_client.requests.post")
+    @patch("app.ollama_client.httpx.AsyncClient.stream")
     def test_token_limit_does_not_make_malformed_content_valid(self, post):
         for message in ({}, {"content": None}, {"content": 123}):
             with self.subTest(message=message):

@@ -9,7 +9,7 @@ class UserSettingsTests(BackendTestCase):
 
         response = self.client.get(
             "/user-settings",
-            query_string={"userId": "local-admin", "email": "admin.local@kent.edu"},
+            query_string={"userId": self.seeded_user_ids["admin.local@kent.edu"], "email": "admin.local@kent.edu"},
             headers=self.admin_headers,
         )
         self.assertEqual(response.status_code, 200)
@@ -21,14 +21,14 @@ class UserSettingsTests(BackendTestCase):
         self._log("Patching themePreference through key endpoint. Expecting persisted update.")
         update_response = self.client.patch(
             "/user-settings/themePreference",
-            json={"userId": "local-admin", "email": "admin.local@kent.edu", "value": "dark"},
+            json={"userId": self.seeded_user_ids["admin.local@kent.edu"], "email": "admin.local@kent.edu", "value": "dark"},
             headers=self.admin_headers,
         )
         self.assertEqual(update_response.status_code, 200)
 
         read_response = self.client.get(
             "/user-settings",
-            query_string={"userId": "local-admin", "email": "admin.local@kent.edu"},
+            query_string={"userId": self.seeded_user_ids["admin.local@kent.edu"], "email": "admin.local@kent.edu"},
             headers=self.admin_headers,
         )
         self.assertEqual(read_response.status_code, 200)

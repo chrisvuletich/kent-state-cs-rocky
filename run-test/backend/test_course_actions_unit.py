@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from mongita import MongitaClientMemory
 
 from backend.course_actions import add_course_members, can_manage_people, create_course_group, filter_visible_courses, regenerate_course_api_key
 
@@ -47,19 +48,19 @@ class CourseActionsUnitTests(unittest.TestCase):
         self.assertNotEqual(create_course_group(course, "Team A")["groups"][0]["id"], original_id)
 
     def test_regenerate_course_api_key_upserts_same_owner_key(self):
-        collection = FakeCollection()
+        collection = MongitaClientMemory()["test"]["keys"]
         course = {"id": 1, "code": "SE 3010"}
 
         first = regenerate_course_api_key(course, collection, "ksuid000000001")
-        second = regenerate_course_api_key(course, collection, "ksuid000000001")
+        second = regenerate_course_api_key(course, collection, "ksuid000000001", expected=collection.find_one({}))
 
-        self.assertEqual(len(collection.rows), 1)
+        self.assertEqual(collection.count_documents({}), 1)
         self.assertEqual(first["owner_id"], "ksuid000000001")
         self.assertEqual(second["owner_id"], "ksuid000000001")
         self.assertNotEqual(first["api_key"], second["api_key"])
 
     def test_regenerate_course_api_key_assigns_unique_public_key_ids(self):
-        collection = FakeCollection()
+        collection = MongitaClientMemory()["test"]["keys"]
         course = {"id": 1, "code": "SE 3010"}
 
         first = regenerate_course_api_key(
@@ -80,11 +81,11 @@ class CourseActionsUnitTests(unittest.TestCase):
         self.assertNotEqual(first["key_id"], second["key_id"])
 
     def test_regenerate_course_api_key_preserves_public_key_id_for_same_slot(self):
-        collection = FakeCollection()
+        collection = MongitaClientMemory()["test"]["keys"]
         course = {"id": 1, "code": "SE 3010"}
 
         first = regenerate_course_api_key(course, collection, "ksuid000000001", {"slot_index": 1})
-        second = regenerate_course_api_key(course, collection, "ksuid000000001", {"slot_index": 1})
+        second = regenerate_course_api_key(course, collection, "ksuid000000001", expected=collection.find_one({}))
 
         self.assertEqual(first["key_id"], second["key_id"])
         self.assertNotEqual(first["api_key"], second["api_key"])

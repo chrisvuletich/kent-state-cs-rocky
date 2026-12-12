@@ -47,9 +47,19 @@ curl -N http://127.0.0.1:5002/generate \
   }'
 ```
 
-The bridge bounds individual provider lines to 1 MiB and each provider stream
-to 16 MiB. A downstream disconnect closes the Ollama response and releases the
-inference slot immediately.
+Install the updated `requirements.txt` before restarting the bridge. Generation
+uses HTTPX with a direct connection to `OLLAMA_BASE_URL` (no environment proxy).
+The existing `ROCKY_OLLAMA_TIMEOUT_SECONDS` (default 150) is one elapsed-time
+budget for connection, headers and response, separate from queue wait. Receiving
+thinking or output does not reset it. Both transports require boolean
+`done: true` and bound provider bodies to 16 MiB; NDJSON lines are capped at
+1 MiB. An unfinished buffered response is not a successful answer.
+
+Accepted streams send a blank keepalive before opening Ollama. Further
+keepalives cover the wait for headers as well as gaps in visible text.
+On stream closure, Granite cancels any pending read, closes the upstream
+connection and releases the slot. Buffered timeouts return HTTP 504; after
+the stream opens, timeouts use a terminal `model_timeout` error event.
 
 Rocky consumes this private stream and translates it into public Responses SSE.
 With active function definitions the private completed frame also carries

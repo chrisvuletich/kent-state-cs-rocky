@@ -1,6 +1,10 @@
+import asyncio
+from contextlib import asynccontextmanager
 import json
+import time
+
+import httpx
 import requests
-from urllib3.exceptions import ReadTimeoutError
 
 from app.config import env_float, env_http_url
 from rocky_common.function_tools import ToolError, validated_calls
@@ -25,7 +29,6 @@ _PROVIDER_INTEGER_FIELDS = (
 )
 # Max string length for Metadata fields
 _MAX_PROVIDER_STRING_LENGTH = 256
-_STREAM_CHUNK_BYTES = 16 * 1024
 _MAX_STREAM_LINE_BYTES = 1024 * 1024
 _MAX_STREAM_BODY_BYTES = 16 * 1024 * 1024
 
@@ -37,18 +40,6 @@ class OllamaCallError(Exception):
         super().__init__(kind)
         self.kind = kind
         self.telemetry = telemetry
-
-
-def _request_error_kind(error):
-    wrapped_read_timeout = any(
-        isinstance(detail, ReadTimeoutError)
-        for detail in getattr(error, "args", ())
-    )
-    return (
-        "timeout"
-        if isinstance(error, requests.Timeout) or wrapped_read_timeout
-        else "network_error"
-    )
 
 
 def check_ollama_readiness(model, *, require_vision=False, require_thinking=False, require_tools=False):
@@ -156,243 +147,201 @@ def _build_chat_request(model, messages, options, think, *, stream, tools=()):
     return request_body, telemetry
 
 
-def _close_response(response):
+def _check_deadline(deadline, telemetry):
+    # Also check between frames: a busy buffered socket may never yield to asyncio.
+    if time.monotonic() >= deadline:
+        raise OllamaCallError("timeout", telemetry)
+
+
+@asynccontextmanager
+async def _chat_response(body, telemetry, deadline):
+    """One deadline covers connection, headers, thinking and the last byte."""
     try:
-        response.close()
-    except (AttributeError, requests.RequestException):
-        pass
+        async with httpx.AsyncClient(timeout=OLLAMA_TIMEOUT_SECONDS, trust_env=False) as client:
+            async with client.stream(
+                "POST", OLLAMA_BASE_URL + "/api/chat", content=body,
+                headers={"Content-Type": "application/json", "Accept-Encoding": "identity"},
+            ) as response:
+                _check_deadline(deadline, telemetry)
+                if not 200 <= response.status_code < 300:
+                    kind = "timeout" if response.status_code in (408, 504) else "http_error"
+                    raise OllamaCallError(kind, telemetry)
+                yield response
+    except httpx.TimeoutException as error:
+        raise OllamaCallError("timeout", telemetry) from error
+    except httpx.HTTPError as error:
+        raise OllamaCallError("network_error", telemetry) from error
 
 
-def _iter_bounded_ndjson_lines(response, telemetry):
+async def _chunks(response, telemetry, deadline):
+    async for chunk in response.aiter_bytes():
+        _check_deadline(deadline, telemetry)
+        telemetry["model_output_bytes"] += len(chunk)
+        if telemetry["model_output_bytes"] > _MAX_STREAM_BODY_BYTES:
+            raise OllamaCallError("invalid_response", telemetry)
+        yield chunk
+
+
+async def _iter_bounded_ndjson_lines(response, telemetry, deadline):
     buffer = bytearray()
-
-    try:
-        chunks = response.iter_content(chunk_size=_STREAM_CHUNK_BYTES)
-        for chunk in chunks:
-            if not chunk:
-                continue
-            if not isinstance(chunk, bytes):
+    async for chunk in _chunks(response, telemetry, deadline):
+        buffer.extend(chunk)
+        start = 0
+        while (end := buffer.find(b"\n", start)) >= 0:
+            _check_deadline(deadline, telemetry)
+            line = bytes(buffer[start:end]).removesuffix(b"\r")
+            if len(line) > _MAX_STREAM_LINE_BYTES:
                 raise OllamaCallError("invalid_response", telemetry)
-
-            telemetry["model_output_bytes"] += len(chunk)
-            if telemetry["model_output_bytes"] > _MAX_STREAM_BODY_BYTES:
-                raise OllamaCallError("invalid_response", telemetry)
-
-            buffer.extend(chunk)
-            while True:
-                newline_index = buffer.find(b"\n")
-                if newline_index < 0:
-                    if len(buffer) > _MAX_STREAM_LINE_BYTES:
-                        raise OllamaCallError("invalid_response", telemetry)
-                    break
-
-                line = bytes(buffer[:newline_index])
-                del buffer[:newline_index + 1]
-                if line.endswith(b"\r"):
-                    line = line[:-1]
-                if len(line) > _MAX_STREAM_LINE_BYTES:
-                    raise OllamaCallError("invalid_response", telemetry)
-                if line.strip():
-                    yield line
-    except requests.RequestException as error:
-        raise OllamaCallError(_request_error_kind(error), telemetry) from error
-
-    if buffer:
+            if line.strip():
+                yield line
+            start = end + 1
+        del buffer[:start]
         if len(buffer) > _MAX_STREAM_LINE_BYTES:
             raise OllamaCallError("invalid_response", telemetry)
-        line = bytes(buffer[:-1] if buffer.endswith(b"\r") else buffer)
-        if line.strip():
-            yield line
+    if buffer.strip():
+        yield bytes(buffer)
 
 
-class OllamaChatStream:
-    """Single-use, bounded iterator over Ollama chat text deltas."""
+def _decode_frame(raw, telemetry):
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as error:
+        raise OllamaCallError("invalid_response", telemetry) from error
+    if not isinstance(data, dict) or "error" in data or not isinstance(data.get("done"), bool):
+        raise OllamaCallError("invalid_response", telemetry)
+    message = data.get("message")
+    if (not isinstance(message, dict) or not isinstance(message.get("content"), str)
+            or (message.get("thinking") is not None and not isinstance(message["thinking"], str))):
+        raise OllamaCallError("invalid_response", telemetry)
+    try:
+        message["content"].encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise OllamaCallError("invalid_response", telemetry) from error
+    if data["done"]:
+        telemetry["provider"] = _extract_provider_telemetry(data)
+    return data["done"], message
 
-    def __init__(self, response, telemetry, tools=(), parallel=False):
-        self.tool_calls = [] if tools else None
-        self._tools = tools
-        self._parallel = parallel
-        self._response = response
-        self._telemetry = telemetry
-        self._iterated = False
-        self._closed = False
-        self._thinking_present = False
-        self._completed = False
-        self._content_present = False
 
-    @property
-    def telemetry(self):
-        return self._telemetry
+def _final_calls(calls, tools, parallel, telemetry):
+    reason = telemetry["provider"].get("stop_reason")
+    if reason == "length":
+        return []
+    if calls and reason != "stop":
+        raise OllamaCallError("invalid_response", telemetry)
+    try:
+        return validated_calls(calls, tools, parallel)
+    except ToolError as error:
+        raise OllamaCallError("invalid_response", telemetry) from error
 
-    @property
-    def thinking_present(self):
-        return self._thinking_present
 
-    def close(self):
-        if not self._closed:
-            self._closed = True
-            _close_response(self._response)
-
-    def __iter__(self):
-        if self._iterated:
-            raise RuntimeError("An Ollama chat stream can only be consumed once.")
-        self._iterated = True
-
-        try:
-            for raw_line in _iter_bounded_ndjson_lines(
-                self._response,
-                self._telemetry,
-            ):
-                try:
-                    data = json.loads(raw_line)
-                except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                    raise OllamaCallError(
-                        "invalid_response",
-                        self._telemetry,
-                    ) from error
-
-                if not isinstance(data, dict) or "error" in data:
-                    raise OllamaCallError("invalid_response", self._telemetry)
-
-                done = data.get("done")
-                message = data.get("message")
-                if not isinstance(done, bool) or not isinstance(message, dict):
-                    raise OllamaCallError("invalid_response", self._telemetry)
-
-                content = message.get("content")
-                thinking = message.get("thinking")
-                if "tool_calls" in message and message["tool_calls"] != []:
-                    batch = message["tool_calls"]
-                    if self.tool_calls is None or not isinstance(batch, list) or len(self.tool_calls) + len(batch) > 16:
-                        raise OllamaCallError("invalid_response", self._telemetry)
-                    self.tool_calls.extend(batch)
-                if not isinstance(content, str) or (
-                    thinking is not None and not isinstance(thinking, str)
-                ):
-                    raise OllamaCallError("invalid_response", self._telemetry)
-
-                if thinking:
-                    self._thinking_present = True
-                if content:
-                    self._content_present = True
-                    yield content
-
-                if done:
-                    self._telemetry["provider"] = _extract_provider_telemetry(data)
-                    self._completed = True
-                    break
-
-            limit_reached = self._telemetry.get("provider", {}).get("stop_reason") == "length"
-            if self.tool_calls:
-                try:
-                    if limit_reached:
-                        self.tool_calls.clear()
-                    elif self._telemetry.get("provider", {}).get("stop_reason") != "stop":
-                        raise ToolError("tool_calls", "Unfinished calls.")
-                    else:
-                        self.tool_calls = validated_calls(self.tool_calls, self._tools, self._parallel)
-                except ToolError as error:
-                    raise OllamaCallError("invalid_response", self._telemetry) from error
-            if not self._completed or (not self._content_present and not limit_reached and not self.tool_calls):
-                raise OllamaCallError("invalid_response", self._telemetry)
-        finally:
-            self.close()
+async def _buffered_chat(body, telemetry):
+    deadline = time.monotonic() + OLLAMA_TIMEOUT_SECONDS
+    raw = bytearray()
+    try:
+        async with asyncio.timeout(OLLAMA_TIMEOUT_SECONDS):
+            async with _chat_response(body, telemetry, deadline) as response:
+                async for chunk in _chunks(response, telemetry, deadline):
+                    raw.extend(chunk)
+    except TimeoutError as error:
+        raise OllamaCallError("timeout", telemetry) from error
+    _check_deadline(deadline, telemetry)
+    return _decode_frame(raw, telemetry)
 
 
 def call_ollama_chat(model, messages, options=None, think=None, *, tools=(), parallel=False):
-    url = OLLAMA_BASE_URL + "/api/chat"
-    request_body, telemetry = _build_chat_request(
-        model,
-        messages,
-        options,
-        think,
-        stream=False,
-        tools=tools,
-    )
-
-    try:
-        response = requests.post(
-            url,
-            data=request_body,
-            headers={"Content-Type": "application/json"},
-            timeout=OLLAMA_TIMEOUT_SECONDS,
-        )
-    except requests.RequestException as error:
-        raise OllamaCallError(_request_error_kind(error), telemetry) from error
-
-    response_body = response.content
-    if not isinstance(response_body, bytes):
-        response_body = b""
-    telemetry["model_output_bytes"] = len(response_body)
-
-    try:
-        data = json.loads(response_body)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        data = None
-    telemetry["provider"] = _extract_provider_telemetry(data)
-
-    try:
-        response.raise_for_status()
-    except requests.HTTPError as error:
-        kind = "timeout" if response.status_code in (408, 504) else "http_error"
-        raise OllamaCallError(kind, telemetry) from error
-
-    message = data.get("message") if isinstance(data, dict) else None
-    content = message.get("content") if isinstance(message, dict) else None
-    # Thinking uses the same generation budget as visible output. A valid
-    # length-limited reply may therefore have no answer text at all.
-    limit_reached = telemetry["provider"].get("stop_reason") == "length"
-    calls = []
-    if isinstance(message, dict) and "tool_calls" in message and not limit_reached:
-        try:
-            calls = validated_calls(message["tool_calls"], tools, parallel)
-            if calls and (data.get("done") is not True or data.get("done_reason") != "stop"):
-                raise ToolError("tool_calls", "Unfinished function call.")
-        except ToolError as error:
-            raise OllamaCallError("invalid_response", telemetry) from error
-    if not isinstance(content, str) or (not content.strip() and not limit_reached and not calls):
+    body, telemetry = _build_chat_request(model, messages, options, think, stream=False, tools=tools)
+    done, message = asyncio.run(_buffered_chat(body, telemetry))
+    if not done:
         raise OllamaCallError("invalid_response", telemetry)
-
-    thinking = message.get("thinking")
-    if thinking is not None and not isinstance(thinking, str):
+    calls = _final_calls(message.get("tool_calls", []), tools, parallel, telemetry)
+    content = message["content"]
+    if not content.strip() and not calls and telemetry["provider"].get("stop_reason") != "length":
         raise OllamaCallError("invalid_response", telemetry)
     return {
         "content": content,
         "tool_calls": calls,
-        "thinking_present": bool(thinking),
+        "thinking_present": bool(message.get("thinking")),
         "telemetry": telemetry,
     }
 
 
+STREAM_STARTED = object()
+
+
+class OllamaChatStream:
+    """Drive one cancellable provider read at a time from synchronous WSGI."""
+
+    def __init__(self, body, telemetry, tools, parallel):
+        self._body = body
+        self.telemetry = telemetry
+        self._tools = tools
+        self._parallel = parallel
+        self.tool_calls = [] if tools else None
+        self.thinking_present = False
+        self._iterated = False
+
+    async def _events(self, deadline):
+        visible = False
+        async with _chat_response(self._body, self.telemetry, deadline) as response:
+            yield STREAM_STARTED
+            async for line in _iter_bounded_ndjson_lines(response, self.telemetry, deadline):
+                done, message = _decode_frame(line, self.telemetry)
+                calls = message.get("tool_calls", [])
+                if calls != []:
+                    if self.tool_calls is None or not isinstance(calls, list) or len(self.tool_calls) + len(calls) > 16:
+                        raise OllamaCallError("invalid_response", self.telemetry)
+                    self.tool_calls.extend(calls)
+                self.thinking_present |= bool(message.get("thinking"))
+                if message["content"]:
+                    visible |= bool(message["content"].strip())
+                    yield message["content"]
+                if done:
+                    if self.tool_calls:
+                        self.tool_calls = _final_calls(self.tool_calls, self._tools, self._parallel, self.telemetry)
+                    if not visible and not self.tool_calls and self.telemetry["provider"].get("stop_reason") != "length":
+                        raise OllamaCallError("invalid_response", self.telemetry)
+                    return
+        raise OllamaCallError("invalid_response", self.telemetry)
+
+    def events(self, heartbeat_seconds):
+        if self._iterated:
+            raise RuntimeError("An Ollama chat stream can only be consumed once.")
+        self._iterated = True
+        deadline = time.monotonic() + OLLAMA_TIMEOUT_SECONDS
+        # Keep the same read pending across heartbeats, including the wait
+        # for provider headers. Never run a detached reader after disconnect.
+        with asyncio.Runner() as runner:
+            events = self._events(deadline)
+            pending = None
+            try:
+                while True:
+                    _check_deadline(deadline, self.telemetry)
+                    pending = runner.get_loop().create_task(anext(events))
+                    while not pending.done():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise OllamaCallError("timeout", self.telemetry)
+                        runner.run(asyncio.wait({pending}, timeout=min(heartbeat_seconds, remaining)))
+                        if not pending.done():
+                            _check_deadline(deadline, self.telemetry)
+                            yield None
+                    try:
+                        event = pending.result()
+                    except StopAsyncIteration:
+                        _check_deadline(deadline, self.telemetry)
+                        return
+                    _check_deadline(deadline, self.telemetry)
+                    yield event
+            finally:
+                # Unwind the outer generator first. Runner's default shutdown
+                # would close nested HTTPX context managers concurrently.
+                if pending is not None and not pending.done():
+                    pending.cancel()
+                    runner.run(asyncio.wait({pending}))
+                runner.run(events.aclose())
+
+
 def call_ollama_chat_stream(model, messages, options=None, think=None, *, tools=(), parallel=False):
-    """Open an Ollama chat stream without consuming its NDJSON body."""
-    url = OLLAMA_BASE_URL + "/api/chat"
-    request_body, telemetry = _build_chat_request(
-        model,
-        messages,
-        options,
-        think,
-        stream=True,
-        tools=tools,
-    )
-
-    try:
-        response = requests.post(
-            url,
-            data=request_body,
-            headers={"Content-Type": "application/json"},
-            stream=True,
-            timeout=OLLAMA_TIMEOUT_SECONDS,
-        )
-    except requests.RequestException as error:
-        raise OllamaCallError(_request_error_kind(error), telemetry) from error
-
-    try:
-        response.raise_for_status()
-    except requests.HTTPError as error:
-        status_code = getattr(response, "status_code", None)
-        _close_response(response)
-        kind = "timeout" if status_code in (408, 504) else "http_error"
-        raise OllamaCallError(kind, telemetry) from error
-
-    return OllamaChatStream(response, telemetry, tools, parallel)
+    """Build a lazy stream: provider headers are part of the heartbeat window."""
+    body, telemetry = _build_chat_request(model, messages, options, think, stream=True, tools=tools)
+    return OllamaChatStream(body, telemetry, tools, parallel)

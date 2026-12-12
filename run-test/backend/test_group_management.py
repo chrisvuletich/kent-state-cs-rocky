@@ -206,11 +206,11 @@ class GroupManagementTests(BackendTestCase):
     def test_key_generated_during_group_deletion_is_never_delivered_or_authorized(self):
         original_generate = main.regenerate_course_api_key
         generated = []
-        def delete_before_insert(course, *args):
+        def delete_before_insert(course, *args, **kwargs):
             current = self._course()
             current["groups"] = current["groups"][1:]
             main.courses.replace_one({"_id": current["_id"]}, current)
-            result = original_generate(course, *args)
+            result = original_generate(course, *args, **kwargs)
             generated.append(result)
             return result
         with patch.object(main, "regenerate_course_api_key", side_effect=delete_before_insert):

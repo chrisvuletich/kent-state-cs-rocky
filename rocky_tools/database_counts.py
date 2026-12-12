@@ -20,6 +20,7 @@ IMPORTANT_COLLECTIONS: tuple[tuple[str, str], ...] = (
     ("conversations", "conversations"),
     ("messages", "messages"),
     ("responses", "responses"),
+    ("counters", "counters"),
 )
 
 

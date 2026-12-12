@@ -73,6 +73,28 @@ either turn can stream. Dispatch functions only from the final
 `response.completed` output. For the mapping, wire contract and measured Granite fixtures, see
 [`FUNCTION_CALLING_AND_REASONING_CONTRACT.md`](FUNCTION_CALLING_AND_REASONING_CONTRACT.md).
 
+## Website turns and continuation history
+
+One website conversation accepts one generation at a time. Overlapping sends
+return HTTP 409 (`conversation_busy`) before saving a second prompt or calling
+Granite. Other conversations and direct API branches using
+`previous_response_id` are independent. The owner-scoped claim lives on the
+conversation document. Rocky releases it after finalization or disconnect;
+if a worker dies, the next send can reclaim it after the Granite client timeout
+plus 60 seconds (375 seconds by default). Active streams refresh the claim.
+
+Website model context uses at most the latest 20 eligible messages. Only
+complete prompt/answer pairs are replayed. New pairs share a turn ID; older
+messages are paired by adjacency. Viewing and exporting history still includes
+failed, pending and older messages. Both website and API history are trimmed
+by whole user turns, including any associated function calls and results.
+The current input and instructions take priority over stored history.
+
+The output ceiling applies to the final model input. An image retained from
+history qualifies for the image limit even if the follow-up is text. If the
+last image is dropped, the text limit applies. An explicit budget above that
+limit returns a 400 on `max_output_tokens`; it is never silently reduced.
+
 ## Request rate limits
 
 Rocky applies separate per-key, fixed-minute request limits to
@@ -89,9 +111,27 @@ includes:
 
 An exhausted key receives HTTP `429`, error code `rate_limit_exceeded`, the
 same three request-limit headers, and `Retry-After` in whole seconds. Invalid
-credentials, malformed JSON, and health/readiness checks do not consume these
-limits. Authenticated validation failures do consume a request. Rocky does not
+credentials and health/readiness checks do not consume these limits. Authenticated
+requests count even for malformed JSON, oversized bodies handled by Rocky, and
+validation failures. Rocky does not
 enforce token-per-minute limits, so it does not emit token-limit headers.
+
+## Request errors
+
+Both public routes include `x-request-id` and `X-Rocky-Request-Id` on errors.
+Before streaming begins the response is JSON: `{error: {message, type, param, code}}`.
+After streaming begins, check for a final `error` event even when HTTP status is 200.
+
+- A non-string content block type returns 400 `invalid_type` with the field path.
+  Requests must be JSON objects with valid Unicode, no NUL in field names,
+  finite numbers, signed 64-bit integers and at most 64 levels of nesting.
+  Unrepresentable bodies follow the 400 `invalid_json` path.
+- Missing or invalid credentials return 401. If key or access-policy lookup
+  fails, Rocky returns 503 `authentication_unavailable` without running the model.
+- Missing or differently owned previous responses return 404 `response_not_found`.
+  A failed context read or write returns 503 `response_storage_unavailable` or
+  the corresponding stream error. A write failure can occur after generation;
+  don't treat partial output as a saved continuation.
 
 Generation-token exhaustion is separate from rate limiting. When the provider
 reports `stop_reason: length`, buffered responses return HTTP 200 with
@@ -105,7 +145,7 @@ history. Audit telemetry records outcome `failed`, HTTP 200, error stage
 
 ## Permanent request records
 
-When telemetry is enabled, every `POST /v1/responses` attempt receives an
+When telemetry is enabled, every `GET /v1/models` or `POST /v1/responses` attempt receives an
 `x-request-id` (also available as `X-Rocky-Request-Id`) and is written to
 `telemetry_interactions`. Records include the complete parsed request and public response, credential
 ownership, trustworthy user attribution when available, course/group context,
@@ -121,5 +161,8 @@ an unparseable body.
 
 Production defaults to `ROCKY_REQUIRE_REQUEST_LOGGING=true`. If the initial
 audit insert or any required pre-inference request, identity, or model-input
-update fails, Rocky returns `503` without invoking the model. Set the variable
+update fails, Rocky returns `503` without invoking the model. A required final
+write failure prevents a success response (`request_logging_unavailable`).
+When storage itself is unavailable a record may be missing or remain in
+`received`; correlate by request ID when investigating. Set the variable
 explicitly to `false` only when unlogged inference is acceptable.

@@ -150,27 +150,30 @@ def record_audit_event(deps, event_type, **kwargs):
 
 
 def stage_course_audit(before, after, events):
-    """Include audit records in the SAME compare-and-set as the course edit."""
+    """Append to the owning document in the same write as the mutation."""
     pending = list(before.get(PENDING_COURSE_AUDIT, [])) + events
     if len(pending) > MAX_PENDING_COURSE_EVENTS:
-        raise AuditBacklogFull("Course audit backlog must be delivered before further edits.")
+        raise AuditBacklogFull("Audit backlog must be delivered before further edits.")
     if pending:
         after[PENDING_COURSE_AUDIT] = pending
 
 
 def flush_course_audit(deps, course_object_id):
+    return flush_audit(deps, deps["courses"], course_object_id)
+
+
+def flush_audit(deps, collection, document_id):
     """Idempotently copy durable events, then CAS-clear only the copied batch.
 
     No worker/queue service is needed: group requests and audit reads retry
     delivery. A crash or uncertain insert outcome leaves the original event ID
-    on the course, so the next attempt cannot create a duplicate or lose it.
+    on the source document, so the next attempt cannot create a duplicate or lose it.
     """
-    courses = deps["courses"]
     try:
         for _ in range(3):
-            course = courses.find_one({"_id": course_object_id})
+            course = collection.find_one({"_id": document_id})
             pending = (course or {}).get(PENDING_COURSE_AUDIT, [])
-            if not pending:
+            if not pending and not (course or {}).get("removed_at"):
                 return True
             for event in pending:
                 try:
@@ -178,16 +181,60 @@ def flush_course_audit(deps, course_object_id):
                 except (DuplicateKeyError, MongitaDuplicateKeyError):
                     if deps["api_history"].find_one({"_id": event["_id"]}) != event:
                         raise
-            cleared = courses.update_one(
-                {"_id": course_object_id, PENDING_COURSE_AUDIT: {"$eq": pending}},
-                {"$set": {PENDING_COURSE_AUDIT: []}},
-            )
-            if cleared.matched_count:
+            guard = {"_id": document_id, PENDING_COURSE_AUDIT: {"$eq": course.get(PENDING_COURSE_AUDIT)}}
+            if collection.name == "whitelist_users" and course.get("removed_at"):
+                # Delete only after verifying delivery, without a clear/delete crash window.
+                guard["removed_at"] = course["removed_at"]
+                if collection.delete_many(guard).deleted_count:
+                    return True
+            elif collection.update_one(guard, {"$set": {PENDING_COURSE_AUDIT: []}}).matched_count:
                 return True
         return False  # Concurrent append: leave remaining events for retry.
     except Exception as error:
-        deps["logger"].warning("audit.course_delivery_pending error_type=%s", type(error).__name__)
+        deps["logger"].warning("audit.delivery_pending error_type=%s", type(error).__name__)
         return False
+
+
+def audited_update(deps, collection, before, changes, event):
+    """Commit a small patch and its audit record together, never a stale replacement."""
+    patch = dict(changes)
+    stage_course_audit(before, patch, [event])
+    guard = {"_id": before["_id"]}
+    if collection.name == "api_keys":
+        from backend.course_actions import key_guard
+        guard.update(key_guard(before))
+    guard.update({field: {"$eq": before.get(field)} for field in patch})
+    if not collection.update_one(guard, {"$set": patch}).matched_count:
+        raise AuditConflict()
+    flush_audit(deps, collection, before["_id"])
+
+
+class AuditConflict(Exception):
+    pass
+
+
+AUDITED_COLLECTIONS = ("courses", "users", "whitelist_users", "api_keys")
+
+
+def pending_documents(collection):
+    if type(collection).__module__.startswith("mongita"):
+        return (row for row in collection.find({}) if row.get(PENDING_COURSE_AUDIT))
+    return collection.find({"_pending_audit_events.0": {"$exists": True}},
+                           {PENDING_COURSE_AUDIT: 1})
+
+
+def audit_backlog(db, *, apply=False):
+    """Only replay events already embedded by the application; never recreate mutations."""
+    import logging
+    deps = {"api_history": db["api_history"], "logger": logging.getLogger("audit")}
+    result = {}
+    for name in AUDITED_COLLECTIONS:
+        collection = db[name]
+        if apply:
+            for row in pending_documents(collection):
+                flush_audit(deps, collection, row["_id"])
+        result[name] = sum(len(row[PENDING_COURSE_AUDIT]) for row in pending_documents(collection))
+    return result
 
 
 def _audit_rows(deps: dict[str, Any]):
@@ -197,9 +244,9 @@ def _audit_rows(deps: dict[str, Any]):
     normalize_str = deps["normalize_str"]
     _serialize_value = deps["_serialize_value"]
 
-    for course_record in deps["courses"].find():
-        if course_record.get(PENDING_COURSE_AUDIT):
-            flush_course_audit(deps, course_record["_id"])
+    for name in AUDITED_COLLECTIONS:
+        for row in pending_documents(deps[name]):
+            flush_audit(deps, deps[name], row["_id"])
 
     search = normalize_str(request.args.get("search")).lower()
     role = normalize_str(request.args.get("role")).lower()

@@ -1,5 +1,12 @@
 # Rocky Ubuntu Deployment
 
+For the rebuilt Rocky host, see the [API-only installation](api-only/README.md).
+It runs the inference bridge on Rocky and uses Granite's existing Ollama.
+Use the [website add-on](website/README.md) to restore the site on that host.
+Do not run the full-stack templates below over that installation.
+
+## Separate full-stack layout
+
 This deployment runs the web/API services on Rocky and the model bridge beside
 Ollama on Granite. Nginx on Rocky is the only public API entry point.
 

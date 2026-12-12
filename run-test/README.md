@@ -2,6 +2,10 @@
 
 This folder centralizes isolated automated tests for both backend and frontend.
 
+See the [backend baseline and release checklist](backend-baseline.md) for the
+known-bug tests, required pre-release MongoDB suite, read-only `check-data`
+command and backup verification steps.
+
 ## Test Design (best-practice checklist)
 
 - Keep tests isolated from production data by using an in-memory backend database.

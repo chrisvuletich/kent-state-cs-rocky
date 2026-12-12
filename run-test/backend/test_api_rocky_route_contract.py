@@ -1497,6 +1497,7 @@ class ApiRockyRouteContractTests(unittest.TestCase):
                 "conversation_id": "conversation-one",
                 "user_id": "student-one",
                 "role": "assistant",
+                "turn_id": response.headers["x-request-id"],
                 "content": "Partial answer",
                 "model": self.api.INFERENCE_MODEL,
                 "user_context": chat_context,
@@ -2385,7 +2386,7 @@ class ApiRockyRouteContractTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         request_ai.assert_called_once()
 
-    def test_context_budget_drops_oldest_complete_messages(self):
+    def test_context_budget_drops_oldest_complete_turns(self):
         history = [
             {"role": "user", "content": "oldest-1234"},
             {"role": "assistant", "content": "newest-1234"},
@@ -2394,8 +2395,8 @@ class ApiRockyRouteContractTests(unittest.TestCase):
         with patch.object(self.api, "MAX_CONTEXT_CHARS", 20):
             retained, omitted = self.api.bounded_history_messages(history, current)
 
-        self.assertEqual(retained, [history[-1]])
-        self.assertEqual(omitted, 1)
+        self.assertEqual(retained, [])
+        self.assertEqual(omitted, 2)
 
     def test_chat_api_authenticates_requests_to_granite(self):
         granite_response = Mock(status_code=200)

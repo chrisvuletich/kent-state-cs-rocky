@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from rocky_common.course_keys import is_integer
+
 SEMESTER_YEAR_MIN = 2000
 SEMESTER_YEAR_MAX = 2200
 ALLOWED_TERMS = {"none", "spring", "summer", "fall"}
@@ -46,7 +48,7 @@ def parse_semester(value: Any):
             return None, f"semester.term must be one of: {allowed_terms}."
         if term == "none":
             return {"year": None, "term": "none", "display": None}, None
-        if not isinstance(year, int) or year < SEMESTER_YEAR_MIN or year > SEMESTER_YEAR_MAX:
+        if not is_integer(year) or year < SEMESTER_YEAR_MIN or year > SEMESTER_YEAR_MAX:
             return None, f"semester.year must be an integer between {SEMESTER_YEAR_MIN} and {SEMESTER_YEAR_MAX}."
         return {"year": year, "term": term, "display": semester_display(term, year)}, None
 
@@ -97,7 +99,7 @@ def normalize_course_members(value: Any):
             key_limit = entry.get("keyLimit")
         if key_limit is None:
             key_limit = 1
-        if not isinstance(key_limit, int) or key_limit < 0:
+        if not is_integer(key_limit) or key_limit < 0:
             return None, None, "member key_limit must be an integer >= 0."
 
         normalized = {
@@ -115,7 +117,7 @@ def normalize_course_members(value: Any):
 def validate_group_join_settings(enabled: Any, max_members: Any) -> None:
     if not isinstance(enabled, bool):
         raise ValueError("self_join_enabled must be a boolean.")
-    if max_members is not None and (type(max_members) is not int or not 1 <= max_members <= 2**53 - 1):
+    if max_members is not None and (not is_integer(max_members) or not 1 <= max_members <= 2**53 - 1):
         raise ValueError("max_members must be a positive safe integer or null for no limit.")
 
 
@@ -151,7 +153,7 @@ def normalize_course_groups(value: Any):
             key_limit = entry.get("keyLimit")
         if key_limit is None:
             key_limit = 1
-        if not isinstance(key_limit, int) or key_limit < 0:
+        if not is_integer(key_limit) or key_limit < 0:
             return None, "group key_limit must be an integer >= 0."
 
         enabled = entry.get("self_join_enabled", False)
@@ -192,6 +194,8 @@ def validate_user_payload(payload: Any):
     raw_role = normalize_str(payload.get("role")).lower()
     if raw_role and raw_role not in {"student", "instructor", "admin"}:
         return None, "role must be one of: student, instructor, admin."
+    if raw_role and raw_is_admin is not None and (raw_role == "admin") != is_admin:
+        return None, "Conflicting role and is_admin."
     role = raw_role or ("admin" if is_admin else "student")
     is_admin = role == "admin"
 
@@ -310,7 +314,7 @@ def validate_course_payload(payload: Any):
         instructor_key_limit = payload.get("instructorKeyLimit")
     if instructor_key_limit is None:
         instructor_key_limit = 2
-    if not isinstance(instructor_key_limit, int) or instructor_key_limit < 0:
+    if not is_integer(instructor_key_limit) or instructor_key_limit < 0:
         return None, "instructor_key_limit must be an integer >= 0."
 
     student_ids = payload.get("student_ids")
@@ -324,7 +328,7 @@ def validate_course_payload(payload: Any):
         instructor_handout_limit = payload.get("instructorHandoutLimit")
     if instructor_handout_limit is None:
         instructor_handout_limit = 2
-    if not isinstance(instructor_handout_limit, int) or instructor_handout_limit < 0:
+    if not is_integer(instructor_handout_limit) or instructor_handout_limit < 0:
         return None, "instructor_handout_limit must be an integer >= 0."
 
     cleaned = {
@@ -351,7 +355,9 @@ def validate_course_payload(payload: Any):
         cleaned["instructor"] = instructor_name
 
     course_id = payload.get("id")
-    if isinstance(course_id, int):
+    if "id" in payload and (not is_integer(course_id) or not 1 <= course_id <= 2**53 - 1):
+        return None, "Course ID must be a positive integer."
+    if is_integer(course_id):
         cleaned["id"] = course_id
 
     return cleaned, None
@@ -399,7 +405,7 @@ def validate_api_key_payload(payload: Any):
         owner_id = group_id
     if not owner_id:
         return None, "owner_id is required and must be a non-empty string."
-    if not isinstance(course_id, int):
+    if not is_integer(course_id):
         return None, "course_id is required and must be an integer."
     if not key_hash:
         return None, "hash is required and must be a non-empty string."

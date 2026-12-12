@@ -97,9 +97,14 @@ class CourseKeyPolicyTests(BackendTestCase):
         main.courses.update_one({"id": 1}, {"$set": {"groups": []}})
         self._assert_access(False)
         main.courses.replace_one({"_id": original["_id"]}, original)
+        client = api_rocky.app.test_client()
+        headers = {"Authorization": f"Bearer {self.key}"}
         with patch.object(api_rocky, "courses_col", None):
-            self.assertIsNone(api_rocky.get_key_doc(self.key))
+            response = client.get("/v1/models", headers=headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json["error"]["code"], "authentication_unavailable")
         main.courses.delete_one({"id": 1})
+        self.assertEqual(client.get("/v1/models", headers=headers).status_code, 401)
         self.assertIsNone(api_rocky.get_key_doc(self.key))
 
     def test_account_suspension_overrides_old_automatic_flags_after_reactivation(self):
@@ -277,12 +282,12 @@ class MembershipAuditRecoveryTests(BackendTestCase):
         self.assertFalse(self._course().get(audit.PENDING_COURSE_AUDIT))
 
     def test_join_after_delete_precheck_preserves_the_course_and_its_event(self):
-        original = main.courses.delete_many
-        def delete(query):
-            with patch.object(main.api_history, "insert_one", side_effect=RuntimeError("audit down")):
+        original = handlers.save_course_changes
+        def delete(collection, before, after):
+            with patch.object(handlers, "save_course_changes", original), patch.object(main.api_history, "insert_one", side_effect=RuntimeError("audit down")):
                 self.assertEqual(self._join().status_code, 200)
-            return original(query)
-        with patch.object(main.courses, "delete_many", side_effect=delete):
+            return original(collection, before, after)
+        with patch.object(handlers, "save_course_changes", side_effect=delete):
             response = self.client.delete("/courses/1", headers=self.admin_headers)
         self.assertEqual(response.status_code, 409)
         self.assertIsNotNone(self._course())

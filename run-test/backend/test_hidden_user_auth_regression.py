@@ -102,6 +102,7 @@ class HiddenUserAuthRegressionTests(unittest.TestCase):
         self.original_bypass = os.environ.get("ROCKY_DEV_AUTH_BYPASS")
         os.environ["ROCKY_DEV_AUTH_BYPASS"] = "false"
         self.original_telemetry_store = api_rocky.telemetry_store
+        api_rocky.users_col = FakeCollection([{"_id": SYNTHETIC_OWNER_NORMALIZED}])
         api_rocky.api_keys_col = FakeCollection()
         api_rocky.conversations_col = FakeCollection()
         api_rocky.messages_col = FakeCollection()
@@ -184,6 +185,25 @@ class HiddenUserAuthRegressionTests(unittest.TestCase):
 
         self._assert_invalid(self._post_conversation_list(key))
         self.assertEqual(len(backend_database_a.rows), 1)
+
+    def test_stale_active_website_key_checks_current_account(self):
+        from bson import ObjectId
+        oid = ObjectId()
+        key = "synthetic-website-key"
+        api_rocky.api_keys_col = FakeCollection([self._matching_key_document(key, owner_id=str(oid))])
+        accounts = FakeCollection([{"_id": oid, "is_active": True}])
+        with patch.object(api_rocky, "users_col", accounts):
+            self.assertEqual(self._post_conversation_list(key).status_code, 200)
+            accounts.rows[0]["is_active"] = False
+            self._assert_invalid(self._post_conversation_list(key))
+            accounts.rows.clear()
+            self._assert_invalid(self._post_conversation_list(key))
+
+    def test_website_key_cannot_skip_unavailable_user_policy(self):
+        key = "synthetic-website-key"
+        api_rocky.api_keys_col = FakeCollection([self._matching_key_document(key)])
+        with patch.object(api_rocky, "users_col", None):
+            self.assertEqual(self._post_conversation_list(key).status_code, 503)
 
     def test_inactive_key_returns_exact_401(self):
         key = derive_hidden_api_key(
