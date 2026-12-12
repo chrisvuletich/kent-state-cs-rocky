@@ -11,6 +11,54 @@ from frontend.test_support import BASE_URL, FrontendBrowserTestCase
 
 
 class AdminManagementE2ETests(FrontendBrowserTestCase):
+    def test_admin_can_teach_a_course_without_changing_account_role(self):
+        self._login_as_preview_role("admin")
+        self._set_viewport("desktop")
+        # Start inside another course so a stale workspace cannot mask the new assignment.
+        self.driver.get(f"{BASE_URL}/?frame=courses&course=1")
+        self._assert_title("Courses")
+        self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".course-header")))
+        self._click_element(By.CSS_SELECTOR, "button[aria-controls='rocky-course-menu']")
+        self._click_element(By.CSS_SELECTOR, ".course-popout-create-btn")
+        dialog = self.wait.until(
+            EC.visibility_of_element_located((By.CSS_SELECTOR, ".course-composer-popout"))
+        )
+        dialog.find_element(By.ID, "global-create-course-name-input").send_keys("Admin Taught Course")
+        self.wait.until(EC.presence_of_element_located((
+            By.CSS_SELECTOR, "#global-create-course-instructor-select option:not([value=''])"
+        )))
+        instructor = Select(dialog.find_element(By.ID, "global-create-course-instructor-select"))
+        create = dialog.find_element(By.XPATH, ".//button[normalize-space()='Create Course']")
+        create.click()
+        error = (By.ID, "global-create-course-instructor-error")
+        self.wait.until(EC.visibility_of_element_located(error))
+        instructor.select_by_visible_text("Offline Admin")
+        self.wait.until(EC.invisibility_of_element_located(error))
+        admin_id = instructor.first_selected_option.get_attribute("value")
+        self.assertTrue(admin_id)
+        self.driver.save_screenshot(str(self._process_log_dir / "admin-course-instructor.png"))
+        create.click()
+        self.wait.until(EC.text_to_be_present_in_element(
+            (By.CSS_SELECTOR, ".course-header h2"), "Admin Taught Course"
+        ))
+
+        self.driver.refresh()
+        self._assert_title("Courses")
+        self._click_element(By.ID, "course-tab-course-settings")
+        settings = Select(self.driver.find_element(By.ID, "course-settings-instructor-select"))
+        self.assertEqual(settings.first_selected_option.get_attribute("value"), admin_id)
+        settings.select_by_visible_text("Avery Cole")
+        ta_options = self.driver.find_element(By.ID, "course-settings-ta-dropdown")
+        self.assertNotIn("Offline Admin", ta_options.get_attribute("textContent"))
+        course_summary = (By.CSS_SELECTOR, ".course-header p")
+        self._click_element(By.XPATH, "//button[normalize-space()='Save Course']")
+        self.wait.until(EC.text_to_be_present_in_element(course_summary, "Avery Cole"))
+        Select(self.driver.find_element(By.ID, "course-settings-instructor-select")).select_by_value(admin_id)
+        self._click_element(By.XPATH, "//button[normalize-space()='Save Course']")
+        self.wait.until(EC.text_to_be_present_in_element(course_summary, "Offline Admin"))
+        self._assert_no_framework_error_overlay()
+        self._assert_no_browser_console_errors(allowed_message_fragments=("/api/chat/conversations",))
+
     def _open_roster_as(self, email):
         self.driver.get(f"{BASE_URL}/logout")
         self.wait.until(EC.url_contains("/login"))

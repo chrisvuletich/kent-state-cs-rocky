@@ -1,5 +1,7 @@
 # Course Roster Workflow
 
+In **Create Course** or **Course Settings**, administrators can choose themselves or another administrator as **Instructor**. This assignment applies only to that course and does not change the account's admin role.
+
 After creating a course, use the roster tools to add students individually or import the full class from Canvas.
 
 ## 1. Open your course roster

@@ -33,8 +33,12 @@
 	let lastParsedSemester = '';
 	let lastValidatedForm: CourseEditorForm | undefined;
 	let nameError = '';
+	let instructorError = '';
 
-	$: availableTeacherAssistants = users.filter((user) => user.id !== form.instructorId);
+	$: accounts = users.filter((user) => user.email.trim() && user.email !== 'N/A');
+	$: availableTeacherAssistants = accounts.filter(
+		(user) => !user.isAdmin && user.id !== form.instructorId
+	);
 	$: normalizedTaIds = [...new Set(form.taIds.filter((id) => id && id !== form.instructorId))];
 	$: if (normalizedTaIds.length !== form.taIds.length) {
 		form.taIds = normalizedTaIds;
@@ -42,6 +46,7 @@
 	$: if (form !== lastValidatedForm) {
 		lastValidatedForm = form;
 		nameError = '';
+		instructorError = '';
 	}
 
 	const dispatch = createEventDispatcher<{ submit: void }>();
@@ -121,6 +126,10 @@
 	function submitForm() {
 		if (!form.name.trim()) {
 			nameError = 'Course name is required.';
+			return;
+		}
+		if (!form.instructorId.trim()) {
+			instructorError = 'Select an instructor for this course.';
 			return;
 		}
 		if (useSemesterPicker) {
@@ -239,12 +248,25 @@
 					id={`${idPrefix}-instructor-select`}
 					class="text-input"
 					bind:value={form.instructorId}
+					required
+					aria-invalid={instructorError ? 'true' : undefined}
+					aria-describedby={instructorError ? `${idPrefix}-instructor-error` : undefined}
+					onchange={() => {
+						instructorError = '';
+					}}
 				>
-					<option value="">None</option>
-					{#each users as user}
-						<option value={user.id}>{user.displayName}</option>
+					<option value="" disabled>Select an instructor</option>
+					{#each accounts as user}
+						<option value={user.id} disabled={!user.isActive}>
+							{user.displayName === 'N/A' ? user.email : user.displayName}
+						</option>
 					{/each}
 				</select>
+				{#if instructorError}
+					<p id={`${idPrefix}-instructor-error`} class="field-error" role="alert">
+						{instructorError}
+					</p>
+				{/if}
 			{/if}
 		</div>
 		<div class="form-group">

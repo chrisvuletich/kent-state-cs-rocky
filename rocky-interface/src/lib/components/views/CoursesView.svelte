@@ -767,10 +767,6 @@
 	$: selectedDetail = selectedCourse ? detailsByCourseId[selectedCourse.id] : null;
 	$: selectedGroups = selectedCourse ? groupsByCourseId[selectedCourse.id] || [] : [];
 	$: selectedGroupIds = new Set(selectedGroups.map((group) => group.id));
-	$: nonAdminUsers = allUsers.filter((user) => !user.isAdmin);
-	$: accountUsers = allUsers.filter(
-		(user) => !user.isAdmin && user.email && user.email.trim() && user.email !== 'N/A'
-	);
 	$: currentUserId = $page.data.currentUser?.id?.trim() || '';
 	$: currentUserEmail = $page.data.currentUser?.email?.trim().toLowerCase() || '';
 	$: isCurrentUserAdmin = Boolean($page.data.currentUser?.isAdmin);
@@ -1009,9 +1005,7 @@
 		activeTab = 'home';
 	}
 	$: if (selectedCourse) {
-		const matchingUserByName = nonAdminUsers.find(
-			(user) => user.displayName === selectedCourse.instructor
-		);
+		const matchesByName = allUsers.filter((user) => user.displayName === selectedCourse.instructor);
 		const matchingUserByEmail = selectedCourse.instructorEmail
 			? allUsers.find(
 					(user) =>
@@ -1039,7 +1033,9 @@
 			semester: selectedCourse.semester,
 			color: selectedCourse.color,
 			instructorId:
-				selectedCourse.instructorId || matchingUserByEmail?.id || matchingUserByName?.id || '',
+				selectedCourse.instructorId ||
+				matchingUserByEmail?.id ||
+				(!selectedCourse.instructorEmail && matchesByName.length === 1 ? matchesByName[0].id : ''),
 			taIds: [...new Set(matchedTaIds)]
 		};
 	}
@@ -1270,7 +1266,7 @@
 		);
 
 		if (matchingAccount?.isAdmin) {
-			addEmailError = 'Admins cannot be added to course lists.';
+			addEmailError = 'Admins cannot be added as students. Assign instructors in Course Settings.';
 			return;
 		}
 
@@ -2442,7 +2438,7 @@
 							title="Course Settings"
 							submitLabel="Save Course"
 							idPrefix="course-settings"
-							users={accountUsers}
+							users={allUsers}
 							form={editCourseForm}
 							readOnly={isSelectedCourseClosed}
 							useSemesterPicker={true}

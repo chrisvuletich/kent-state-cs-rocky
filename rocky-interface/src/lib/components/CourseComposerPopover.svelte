@@ -19,6 +19,8 @@
 
 	const page = routePage();
 
+	export let onCreated: () => void;
+
 	let users: User[] = [];
 	let form = {
 		name: '',
@@ -39,9 +41,6 @@
 		}
 	});
 
-	$: accountUsers = users.filter(
-		(user) => !user.isAdmin && user.email && user.email.trim() && user.email !== 'N/A'
-	);
 	$: if ($courseComposerState.isOpen) {
 		form = {
 			name: '',
@@ -69,10 +68,11 @@
 			color: form.color.trim() || randomCourseEditorColor(),
 			instructorId: normalizedInstructorId,
 			taIds: normalizedTaIds,
-			instructorName: accountUsers.find((user) => user.id === normalizedInstructorId)?.displayName
+			instructorName: users.find((user) => user.id === normalizedInstructorId)?.displayName
 		});
 
 		closeCourseComposer();
+		onCreated();
 		await goto(buildAppUrl($page.url, { frame: 'courses', courseId: created.id }));
 	}
 </script>
@@ -105,7 +105,7 @@
 				title="Course Details"
 				submitLabel="Create Course"
 				idPrefix="global-create-course"
-				users={accountUsers}
+				{users}
 				{form}
 				useSemesterPicker={true}
 				semesterYearMin={COURSE_EDITOR_SEMESTER_YEAR_MIN}
