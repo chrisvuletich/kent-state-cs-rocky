@@ -10,7 +10,7 @@
 		type DocumentationCategory,
 		type DocumentationDocument
 	} from '$lib/documentation/registry';
-	import { page } from '$app/stores';
+	import { routePage } from '$lib/stores/routePage';
 	import type { HelpResource } from '$lib/types/help';
 	import {
 		IconHelpCircle,
@@ -28,6 +28,8 @@
 		IconBolt,
 		IconPhoto
 	} from '@tabler/icons-svelte';
+
+	const page = routePage();
 
 	const resources: HelpResource[] = [
 		{
@@ -110,16 +112,14 @@
 
 	async function openDocumentation(id: string) {
 		await goto(buildAppUrl($page.url, { frame: 'help', documentId: id }), {
-			noScroll: true,
-			keepFocus: true
+			reset: false
 		});
 		document.querySelector('.app-content')?.scrollTo({ top: 0, behavior: 'smooth' });
 	}
 
 	async function backToDocumentation() {
 		await goto(buildAppUrl($page.url, { frame: 'help' }), {
-			noScroll: true,
-			keepFocus: true
+			reset: false
 		});
 		document.querySelector('.app-content')?.scrollTo({ top: 0, behavior: 'smooth' });
 	}

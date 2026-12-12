@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { env } from '$env/dynamic/private';
+import * as env from '$app/env/private';
 import { APP_ENV } from '$lib/config/env';
 import { requireProductionSecret } from '$lib/server/privateConfig';
 

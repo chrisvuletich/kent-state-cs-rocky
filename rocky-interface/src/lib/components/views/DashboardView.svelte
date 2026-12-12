@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { page } from '$app/stores';
+	import { routePage } from '$lib/stores/routePage';
 	import { onMount, tick } from 'svelte';
 	import { fetchCourses } from '$lib/api/content';
 	import CourseCard from '$lib/components/cards/CourseCard.svelte';
@@ -7,6 +7,8 @@
 	import { openCourseComposer } from '$lib/stores/courseComposerStore';
 	import { appHref } from '$lib/navigation/appRoute';
 	import type { Course } from '$lib/types/course';
+
+	const page = routePage();
 
 	let viewMode: 'card' | 'list' = 'card';
 	let showViewMenu = false;

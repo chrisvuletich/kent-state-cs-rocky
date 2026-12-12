@@ -1,7 +1,7 @@
 <script lang="ts">
 	import '$lib/styles/components/modules/sidebar.css';
 	import { page } from '$app/state';
-	import { browser } from '$app/environment';
+	import { browser } from '$app/env';
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { fetchCourses } from '$lib/api/content';
 	import type { Course } from '$lib/types/course';

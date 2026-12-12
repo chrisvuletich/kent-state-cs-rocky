@@ -67,8 +67,8 @@ export function isAccessibleRequestedFrame(value: string | null, isAdmin: boolea
 	return isFrameName(normalizedFrame) && canAccessFrame(normalizedFrame, isAdmin);
 }
 
-export function buildAppUrl(current: URL, destination: AppDestination): URL {
-	const url = new URL(current);
+export function buildAppUrl(current: Pick<URL, 'href'>, destination: AppDestination): URL {
+	const url = new URL(current.href);
 	url.pathname = '/';
 	url.hash = '';
 
@@ -100,7 +100,7 @@ export function buildAppUrl(current: URL, destination: AppDestination): URL {
 	return url;
 }
 
-export function appHref(current: URL, destination: AppDestination): string {
+export function appHref(current: Pick<URL, 'href'>, destination: AppDestination): string {
 	const url = buildAppUrl(current, destination);
 	return `${url.pathname}${url.search}`;
 }

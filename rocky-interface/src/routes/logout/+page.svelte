@@ -12,7 +12,7 @@
 		try {
 			if (ENABLE_MICROSOFT_OAUTH) await clearMicrosoftAuthCache();
 		} finally {
-			await goto('/login', { replaceState: true });
+			await goto('/login', { replace: true });
 		}
 	}
 </script>

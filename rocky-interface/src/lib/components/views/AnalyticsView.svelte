@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { browser } from '$app/environment';
+	import { browser } from '$app/env';
 	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
 	import {
@@ -152,7 +152,7 @@
 		appliedFilterSignature = analyticsDataSignature(initialState);
 		const canonicalUrl = analyticsUrl(new URL(window.location.href), filterState());
 		if (canonicalUrl.href !== window.location.href) {
-			void goto(canonicalUrl, { replaceState: true, noScroll: true, keepFocus: true });
+			void goto(canonicalUrl, { replace: true, reset: false });
 		}
 		void loadAnalytics();
 		const handlePopState = () => void restoreAnalyticsLocation();
@@ -170,9 +170,8 @@
 		const previousState = filterState();
 		if (!canDiscardReview()) {
 			await goto(analyticsUrl(new URL(window.location.href), previousState), {
-				replaceState: true,
-				noScroll: true,
-				keepFocus: true
+				replace: true,
+				reset: false
 			});
 			return;
 		}
@@ -232,8 +231,7 @@
 		if (!browser) return;
 		await goto(analyticsUrl(new URL(window.location.href), filterState()), {
 			replaceState,
-			noScroll: true,
-			keepFocus: true
+			reset: false
 		});
 	}
 

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import '$lib/styles/components/modules/admin-panel.css';
-	import { page } from '$app/stores';
+	import { routePage } from '$lib/stores/routePage';
 	import { onMount } from 'svelte';
 	import { fetchUsersForViews } from '$lib/api/users';
 	import { fetchCourses } from '$lib/api/content';
@@ -18,6 +18,8 @@
 		IconChartBar,
 		IconListDetails
 	} from '@tabler/icons-svelte';
+
+	const page = routePage();
 
 	let stats = [
 		{ title: 'Total Users', value: '—', icon: IconUsers },

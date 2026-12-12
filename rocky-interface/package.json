@@ -3,38 +3,38 @@
 	"private": true,
 	"version": "0.0.1",
 	"type": "module",
+	"engines": {
+		"node": "^22.17.0 || >=24"
+	},
 	"scripts": {
 		"dev": "vite dev",
 		"build": "vite build",
 		"preview": "vite preview",
 		"test:unit": "vitest run",
 		"test:coverage": "vitest run --coverage",
-		"prepare": "svelte-kit sync || echo ''",
+		"prepare": "svelte-kit sync",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"lint": "prettier --check .",
 		"format": "prettier --write ."
 	},
 	"devDependencies": {
-		"@sveltejs/adapter-node": "^5.5.6",
-		"@sveltejs/kit": "2.70.2",
-		"@sveltejs/vite-plugin-svelte": "6.2.4",
+		"@sveltejs/adapter-node": "^6.0.7",
+		"@sveltejs/kit": "3.5.2",
+		"@sveltejs/vite-plugin-svelte": "7.3.3",
 		"@types/node": "^25.5.0",
-		"@vitest/coverage-v8": "4.1.10",
+		"@vitest/coverage-v8": "4.1.12",
 		"prettier": "^3.8.1",
 		"prettier-plugin-svelte": "^3.4.1",
-		"svelte": "5.55.9",
-		"svelte-check": "^4.3.5",
-		"typescript": "^5.9.3",
-		"vite": "6.4.3",
-		"vitest": "4.1.10"
+		"svelte": "5.60.2",
+		"svelte-check": "^4.8.0",
+		"typescript": "6.0.3",
+		"vite": "8.4.2",
+		"vitest": "4.1.12"
 	},
 	"dependencies": {
 		"@azure/msal-browser": "^5.6.3",
 		"@humanspeak/svelte-markdown": "^1.6.1",
 		"@tabler/icons-svelte": "^3.44.0"
-	},
-	"overrides": {
-		"cookie": "0.7.2"
 	}
 }

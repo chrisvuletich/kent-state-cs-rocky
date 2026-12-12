@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { page } from '$app/stores';
+	import { routePage } from '$lib/stores/routePage';
 	import { goto } from '$app/navigation';
 	import { createCourse } from '$lib/api/courses';
 	import { fetchUsersForViews } from '$lib/api/users';
@@ -16,6 +16,8 @@
 	import { focusScope } from '$lib/actions/focusScope';
 	import type { User } from '$lib/types/user';
 	import '$lib/styles/components/modules/course-composer.css';
+
+	const page = routePage();
 
 	let users: User[] = [];
 	let form = {

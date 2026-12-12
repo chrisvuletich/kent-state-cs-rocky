@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { page } from '$app/stores';
+	import { routePage } from '$lib/stores/routePage';
 	import {
 		createOAuthWhitelistEntry,
 		fetchOAuthWhitelistEntries,
@@ -19,6 +19,8 @@
 	import { focusScope } from '$lib/actions/focusScope';
 	import { handleTabListKeydown } from '$lib/accessibility/tabs';
 	import '$lib/styles/components/modules/popup.css';
+
+	const page = routePage();
 
 	type UserTab = 'kent' | 'whitelist';
 	type WhitelistField = 'firstName' | 'lastName' | 'email';

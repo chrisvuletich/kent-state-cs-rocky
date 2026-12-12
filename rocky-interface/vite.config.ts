@@ -1,11 +1,13 @@
+import { fileURLToPath } from 'node:url';
+import adapter from '@sveltejs/adapter-node';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { loadEnv } from 'vite';
 import { defineConfig } from 'vitest/config';
 
-export default defineConfig(({ mode }) => {
-	const env = loadEnv(mode, '.', '');
+export default defineConfig(({ mode, command }) => {
 	const baseConfig = {
-		plugins: [sveltekit()],
+		plugins: [sveltekit({ adapter: adapter() })],
+		resolve: { alias: { $lib: fileURLToPath(new URL('./src/lib', import.meta.url)) } },
 		optimizeDeps: {
 			exclude: ['@azure/msal-browser']
 		},
@@ -28,14 +30,11 @@ export default defineConfig(({ mode }) => {
 		}
 	};
 
-	if (mode === 'test') {
+	if (command === 'build' || mode === 'test' || mode === 'production') {
 		return baseConfig;
 	}
 
-	if (mode === 'production') {
-		return baseConfig;
-	}
-
+	const env = loadEnv(mode, '.', 'ROCKY_');
 	const host = env.ROCKY_WEB_HOST?.trim();
 	if (!host) {
 		throw new Error('Missing required env var: ROCKY_WEB_HOST');

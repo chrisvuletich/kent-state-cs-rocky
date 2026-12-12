@@ -1,4 +1,4 @@
-import { env } from '$env/dynamic/private';
+import * as env from '$app/env/private';
 import { error } from '@sveltejs/kit';
 import { deriveHiddenApiKey } from '$lib/server/hiddenApiKey';
 import { APP_ENV } from '$lib/config/env';

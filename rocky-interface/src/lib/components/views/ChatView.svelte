@@ -1,7 +1,7 @@
 <script lang="ts">
 	import '$lib/styles/routes/views/chat.css';
 	import { goto } from '$app/navigation';
-	import { page } from '$app/stores';
+	import { routePage } from '$lib/stores/routePage';
 	import { onDestroy, onMount, tick } from 'svelte';
 	import ChatComposer from '$lib/components/chat/ChatComposer.svelte';
 	import ChatHeader from '$lib/components/chat/ChatHeader.svelte';
@@ -30,6 +30,8 @@
 		ChatImageLimits,
 		ChatMessage
 	} from '$lib/types/chat';
+
+	const page = routePage();
 
 	let input = '';
 	let images: ChatImage[] = [];
@@ -90,9 +92,8 @@
 		conversationUrlSyncInFlight = normalizedId;
 		try {
 			await goto(buildAppUrl($page.url, { frame: 'chat', conversationId: normalizedId }), {
-				replaceState: true,
-				noScroll: true,
-				keepFocus: true
+				replace: true,
+				reset: false
 			});
 		} finally {
 			if (conversationUrlSyncInFlight === normalizedId) conversationUrlSyncInFlight = '';
@@ -625,7 +626,7 @@
 	}
 
 	async function newConversation() {
-		await goto(buildAppUrl($page.url, { frame: 'chat' }), { noScroll: true });
+		await goto(buildAppUrl($page.url, { frame: 'chat' }), { reset: false });
 		await syncConversationFromLocation();
 		if (!sending && !addingImages) await composer?.focus();
 	}
@@ -635,8 +636,7 @@
 		if (!normalizedId) return;
 		if (parseConversationId($page.url.searchParams.get('conversation')) !== normalizedId) {
 			await goto(buildAppUrl($page.url, { frame: 'chat', conversationId: normalizedId }), {
-				noScroll: true,
-				keepFocus: true
+				reset: false
 			});
 		}
 		await syncConversationFromLocation();
@@ -659,7 +659,7 @@
 					frame: 'chat',
 					...(requestedConversationId ? { conversationId: requestedConversationId } : {})
 				}),
-				{ replaceState: true, noScroll: true, keepFocus: true }
+				{ replace: true, reset: false }
 			);
 		}
 		if (requestedConversationId) {

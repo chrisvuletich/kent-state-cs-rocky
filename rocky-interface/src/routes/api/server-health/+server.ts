@@ -1,5 +1,5 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
-import { env } from '$env/dynamic/private';
+import * as env from '$app/env/private';
 
 type ServiceName = 'web' | 'backend' | 'granite' | 'chat-api' | 'ollama';
 
@@ -42,15 +42,20 @@ const SERVICES: ServiceDefinition[] = [
 	}
 ];
 
-async function probeServices(fetch: typeof globalThis.fetch): Promise<ServiceHealth[]> {
+async function probeServices(): Promise<ServiceHealth[]> {
 	return Promise.all(
 		SERVICES.map(async (service) => {
 			const startedAt = Date.now();
 
 			try {
-				const serviceResponse = await fetch(service.url, {
+				// These are server-to-server probes. SvelteKit's event.fetch adds
+				// the site's Origin, which Ollama rejects, even for a healthy server.
+				const serviceResponse = await globalThis.fetch(service.url, {
+					credentials: 'omit',
+					redirect: 'error',
 					signal: AbortSignal.timeout(3000)
 				});
+				await serviceResponse.body?.cancel();
 
 				return {
 					name: service.name,
@@ -68,17 +73,14 @@ async function probeServices(fetch: typeof globalThis.fetch): Promise<ServiceHea
 	);
 }
 
-async function getCheckedServices(
-	fetch: typeof globalThis.fetch,
-	forceRefresh: boolean
-): Promise<ServiceHealth[]> {
+async function getCheckedServices(forceRefresh: boolean): Promise<ServiceHealth[]> {
 	const now = Date.now();
 	if (!forceRefresh && cachedHealth && cachedHealth.expiresAt > now) {
 		return cachedHealth.services;
 	}
 
 	if (!healthCheckInFlight) {
-		healthCheckInFlight = probeServices(fetch).then((services) => {
+		healthCheckInFlight = probeServices().then((services) => {
 			cachedHealth = {
 				expiresAt: Date.now() + HEALTH_CACHE_TTL_MS,
 				services
@@ -94,8 +96,8 @@ async function getCheckedServices(
 	}
 }
 
-export const GET: RequestHandler = async ({ fetch, url }) => {
-	const checkedServices = await getCheckedServices(fetch, url.searchParams.get('refresh') === '1');
+export const GET: RequestHandler = async ({ url }) => {
+	const checkedServices = await getCheckedServices(url.searchParams.get('refresh') === '1');
 
 	const services: ServiceHealth[] = [
 		{

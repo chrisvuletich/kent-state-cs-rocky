@@ -27,7 +27,16 @@ async function loadChatProxy(
 	vi.resetModules();
 	const deriveHiddenApiKey = vi.fn(() => derivedKey);
 
-	vi.doMock('$env/dynamic/private', () => ({ env: privateEnvironment }));
+	vi.doMock('$app/env/private', () => ({
+		ROCKY_CHAT_API_URL: undefined,
+		ROCKY_INTERNAL_PROXY_SECRET: undefined,
+		ROCKY_HIDDEN_API_KEY_SECRET: undefined,
+		ROCKY_CHAT_API_KEY: undefined,
+		ROCKY_PUBLIC_MODEL: undefined,
+		OLLAMA_MODEL: undefined,
+		ROCKY_ENABLE_STREAMING: undefined,
+		...privateEnvironment
+	}));
 	vi.doMock('$lib/server/hiddenApiKey', () => ({ deriveHiddenApiKey }));
 
 	const { chatRequestHeaders, hiddenApiKeyForUser } = await import('./chatProxy');
@@ -47,7 +56,7 @@ function expectServerError(call: () => unknown, message: string) {
 afterEach(() => {
 	vi.clearAllMocks();
 	vi.resetModules();
-	vi.doUnmock('$env/dynamic/private');
+	vi.doUnmock('$app/env/private');
 	vi.doUnmock('$lib/server/hiddenApiKey');
 });
 

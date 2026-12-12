@@ -17,7 +17,7 @@ The frontend does not directly own private data. The backend is the source of tr
 
 ## Prerequisites
 
-- Node.js 20+
+- Node.js 22.17+ (22.x) or 24+
 - npm
 
 ## Local setup

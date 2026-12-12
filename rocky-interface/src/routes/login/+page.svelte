@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { browser } from '$app/environment';
-	import { replaceState } from '$app/navigation';
+	import { browser } from '$app/env';
+	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
 	import { ENABLE_MICROSOFT_OAUTH, ENABLE_PREVIEW_AUTH } from '$lib/config/env';
 	import { getMicrosoftAuthClient } from '$lib/auth/microsoftClient';
@@ -67,7 +67,7 @@
 			if (maybeCode === 'no_token_request_cache_error') {
 				// A stale callback hash or lost request cache can trigger this; clear hash and allow retry.
 				const cleanUrl = `${window.location.pathname}${window.location.search}`;
-				replaceState(cleanUrl, {});
+				await goto(cleanUrl, { shallow: true, replace: true, reset: false });
 				error =
 					'Microsoft sign-in session expired before callback completed. Please click Sign In again.';
 			} else {

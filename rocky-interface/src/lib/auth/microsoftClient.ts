@@ -1,4 +1,4 @@
-import { browser } from '$app/environment';
+import { browser } from '$app/env';
 import { MICROSOFT_OAUTH } from '$lib/config/env';
 
 let clientPromise: Promise<any> | null = null;

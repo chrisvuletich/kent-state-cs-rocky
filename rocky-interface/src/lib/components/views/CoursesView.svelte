@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick } from 'svelte';
-	import { page } from '$app/stores';
+	import { routePage } from '$lib/stores/routePage';
 	import {
 		addCourseMembers,
 		addGroupMembers as addCourseGroupMembers,
@@ -51,6 +51,8 @@
 		GroupSettings
 	} from '$lib/api/courses';
 	import '$lib/styles/components/modules/popup.css';
+
+	const page = routePage();
 
 	type CourseTab = 'home' | 'students' | 'groups' | 'edit-roster' | 'course-settings';
 	type KeySlot = {

@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Python 3.11 or newer
-- Node.js 20 or newer
+- Node.js 22.17+ (22.x) or 24+
 - npm
 - Ollama, with the model named by `OLLAMA_MODEL` installed locally when you want
   to run inference on the development machine
