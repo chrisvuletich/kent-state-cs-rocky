@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime
 from typing import Any
+from mongita.collection import Collection as MongitaCollection
 
 from .telemetry_analytics import (
     as_utc,
@@ -17,7 +18,7 @@ def hardware_documents_in_range(collection, start: datetime, end: datetime):
     try:
         return list(collection.find({"sampled_at": {"$gte": start, "$lt": end}}))
     except Exception:
-        if "mongita" not in type(collection).__module__.lower():
+        if not isinstance(collection, MongitaCollection):
             raise
         rows = []
         for row in collection.find({}):

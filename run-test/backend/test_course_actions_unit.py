@@ -6,29 +6,6 @@ from mongita import MongitaClientMemory
 from backend.course_actions import add_course_members, can_manage_people, create_course_group, filter_visible_courses, regenerate_course_api_key
 
 
-class FakeCollection:
-    def __init__(self):
-        self.rows: list[dict] = []
-
-    def find_one(self, query: dict):
-        for row in self.rows:
-            if all(row.get(k) == v for k, v in query.items()):
-                return row
-        return None
-
-    def insert_one(self, doc: dict):
-        self.rows.append(dict(doc))
-
-    def replace_one(self, query: dict, doc: dict):
-        for idx, row in enumerate(self.rows):
-            if all(row.get(k) == v for k, v in query.items()):
-                self.rows[idx] = dict(doc)
-                return
-
-    def find(self):
-        return list(self.rows)
-
-
 class CourseActionsUnitTests(unittest.TestCase):
     def test_create_course_group_generates_unique_id(self):
         course = {
@@ -91,7 +68,7 @@ class CourseActionsUnitTests(unittest.TestCase):
         self.assertNotEqual(first["api_key"], second["api_key"])
 
     def test_add_course_members_allows_email_before_user_exists(self):
-        users = FakeCollection()
+        users = MongitaClientMemory().db.users
         course = {"members": []}
 
         updated = add_course_members(course, users, [{"email": "future.user@example.com", "role": "student"}], False)
@@ -103,8 +80,8 @@ class CourseActionsUnitTests(unittest.TestCase):
         self.assertEqual(member["email"], "future.user@example.com")
 
     def test_add_course_members_merges_pending_email_with_real_user(self):
-        users = FakeCollection()
-        users.rows.append(
+        users = MongitaClientMemory().db.users
+        users.insert_one(
             {
                 "id": "KSUID000000123",
                 "first_name": "Future",

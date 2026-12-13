@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 from math import ceil, floor
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
+from mongita.collection import Collection as MongitaCollection
+from rocky_common.telemetry_policy import queue_declined, unresolved_after_seconds as configured_threshold
 
 
 WINDOWS = {
@@ -28,7 +30,6 @@ OPERATIONS = {"models.list", "responses.create", "unknown"}
 MAX_BUCKETS = 1_000
 MAX_BREAKDOWN_ROWS = 100
 MAX_REQUEST_ROWS = 200
-DEFAULT_UNRESOLVED_AFTER_SECONDS = 240
 ANALYTICS_ROW_PROJECTION = {
     "request_id": 1,
     "state": 1,
@@ -39,6 +40,8 @@ ANALYTICS_ROW_PROJECTION = {
     "source": 1,
     "operation": 1,
     "inference_dispatched_at": 1,
+    "queue.status": 1,
+    "queue.wait_ms": 1,
     "actor": 1,
     "credential": 1,
     "course": 1,
@@ -140,30 +143,46 @@ def bounded_int(value: str | None, default: int, maximum: int) -> int:
     return parsed
 
 
-def documents_in_range(collection, start: datetime, end: datetime,
-                       projection: dict[str, int] | None = None):
-    """Read only telemetry received within the selected interval."""
-    rows: dict[str, dict[str, Any]] = {}
-    query = {"received_at": {"$gte": start, "$lt": end}}
-    try:
-        result = collection.find(query, projection) if projection else collection.find(query)
-        for row in result:
-            identifier = str(row.get("request_id") or row.get("_id"))
-            rows[identifier] = row
-    except Exception:
-        if "mongita" not in type(collection).__module__.lower():
-            raise
-        # Mongita has deliberately limited query-operator support. This fallback
-        # is only used by the local development backend.
+def analytics_query(start, end, filters, threshold):
+    """Push exact predicates into MongoDB. Aliases and case folding stay in Python."""
+    dates = {"$gte": start, "$lt": end}
+    query = {"received_at": dates}
+    requested = filters["requested_outcome"]
+    if requested in OUTCOMES:
+        query["outcome"] = requested
+    elif requested:
+        query["state"] = "received"
+        # MongoDB dates have millisecond resolution. Round up so a date
+        # just before a fractional cutoff remains unresolved.
+        cutoff = end - timedelta(seconds=min(threshold, (end - start).total_seconds()))
+        cutoff += timedelta(microseconds=(-cutoff.microsecond) % 1000)
+        if requested == "active":
+            dates["$gte"] = cutoff
+        else:
+            dates["$lt"] = cutoff
+    if filters["flagged"] is not None:
+        query["review.flagged"] = True if filters["flagged"] else {"$ne": True}
+    status = filters["review_status"]
+    if status:
+        query["review.status"] = {"$in": [None, status]} if status == "unreviewed" else status
+    exact = all(value is None for key, value in filters.items()
+                if key not in ("requested_outcome", "flagged", "review_status"))
+    return query, exact
+
+
+def documents_in_range(collection, query, projection, *, limit=0, newest=False):
+    """Yield metadata only; close the MongoDB cursor even on early export rejection."""
+    if isinstance(collection, MongitaCollection):
+        # Only local Mongita lacks projections and consistent datetime comparisons.
+        dates = query["received_at"]
         for row in collection.find({}):
             timestamp = received_at(row)
-            if timestamp is not None and start <= timestamp < end:
-                identifier = str(row.get("request_id") or row.get("_id"))
-                if projection:
-                    rows[identifier] = project_document(row, projection)
-                else:
-                    rows[identifier] = row
-    return list(rows.values())
+            if timestamp is not None and dates["$gte"] <= timestamp < dates["$lt"]:
+                yield project_document(row, projection)
+        return
+    sort = [("received_at", -1)] if newest else None
+    with collection.find(query, projection, sort=sort, limit=limit, batch_size=min(limit or 500, 500)) as cursor:
+        yield from cursor
 
 
 def project_document(
@@ -196,7 +215,7 @@ def project_document(
 
 
 def user_usage_summary(collection, identifiers: Iterable[str],
-                       generated_at: datetime | None = None):
+                       generated_at: datetime | None = None, *, threshold=None):
     normalized_identifiers = {
         str(identifier).strip().lower()
         for identifier in identifiers
@@ -212,25 +231,12 @@ def user_usage_summary(collection, identifiers: Iterable[str],
             {"actor.email": {"$in": sorted(normalized_identifiers)}},
         ]
     }
-    try:
-        candidates = collection.find(query, ANALYTICS_ROW_PROJECTION)
-        rows = list(candidates)
-    except Exception:
-        rows = list(collection.find({}))
+    if isinstance(collection, MongitaCollection):
+        rows = collection.find({})  # Local only: no $or or projections.
+    else:
+        rows = collection.find(query, ANALYTICS_ROW_PROJECTION)
 
-    matching_rows: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        actor = row.get("actor") if isinstance(row.get("actor"), dict) else {}
-        actor_identifiers = {
-            str(actor.get(field) or "").strip().lower()
-            for field in ("user_id", "email")
-        }
-        actor_identifiers.discard("")
-        if normalized_identifiers.isdisjoint(actor_identifiers):
-            continue
-        identifier = str(row.get("request_id") or row.get("_id"))
-        matching_rows[identifier] = row
-
+    threshold = threshold if threshold is not None else configured_threshold()
     metrics = metric_accumulator()
     last_request_at = None
     eastern = ZoneInfo("America/New_York")
@@ -238,8 +244,12 @@ def user_usage_summary(collection, identifiers: Iterable[str],
         hour=0, minute=0, second=0, microsecond=0
     ).astimezone(timezone.utc)
     requests_today = 0
-    for row in matching_rows.values():
-        add_row(metrics, row)
+    for row in rows:
+        actor = row.get("actor") if isinstance(row.get("actor"), dict) else {}
+        if not any(str(actor.get(field) or "").strip().lower() in normalized_identifiers
+                   for field in ("user_id", "email")):
+            continue
+        add_row(metrics, classified_row(row, now, threshold))
         timestamp = received_at(row)
         if timestamp is None:
             continue
@@ -255,6 +265,7 @@ def user_usage_summary(collection, identifiers: Iterable[str],
         "requests_today": requests_today,
         "total_requests": public["requests"],
         "active_requests": public["active"],
+        "unresolved_interactions": public["unresolved"],
         "outcomes": public["outcomes"],
         "usage": public["usage"],
         "last_request_at": iso(last_request_at),
@@ -266,34 +277,23 @@ def received_at(row: dict[str, Any]) -> datetime | None:
 
 
 def open_interaction_counts(collection, generated_at: datetime | None = None,
-                            unresolved_after_seconds: int = DEFAULT_UNRESOLVED_AFTER_SECONDS):
+                            unresolved_after_seconds: int | None = None):
+    if unresolved_after_seconds is None:
+        unresolved_after_seconds = configured_threshold()
     if unresolved_after_seconds <= 0:
         raise ValueError("Unresolved request threshold must be positive.")
     now = as_utc(generated_at or utc_now())
     if now is None:
         raise ValueError("The analytics clock is invalid.")
-    try:
-        rows = collection.find(
-            {"state": "received"},
-            {"received_at": 1},
-        )
-    except Exception:
-        if "mongita" not in type(collection).__module__.lower():
-            raise
-        rows = (
-            row for row in collection.find({})
-            if row.get("state") == "received"
-        )
+    options = {} if isinstance(collection, MongitaCollection) else {
+        "projection": {"received_at": 1, "_id": 0},
+    }
+    rows = collection.find({"state": "received"}, **options)
 
     active = 0
     unresolved = 0
     for row in rows:
-        started_at = received_at(row)
-        if started_at is None:
-            unresolved += 1
-            continue
-        age_seconds = max(0, (now - started_at).total_seconds())
-        if age_seconds > unresolved_after_seconds:
+        if outcome(classified_row(row, now, unresolved_after_seconds)) == "unresolved":
             unresolved += 1
         else:
             active += 1
@@ -328,9 +328,18 @@ def latency(row: dict[str, Any]) -> float | None:
     return float(value)
 
 
+def classified_row(row, now, threshold):
+    """Derive open state at a single snapshot time without modifying stored data."""
+    if row.get("outcome") in OUTCOMES:
+        return row
+    started = received_at(row)
+    stale = started is None or (now - started).total_seconds() > threshold
+    return {**row, "outcome": "unresolved" if stale else "active"}
+
+
 def outcome(row: dict[str, Any]) -> str:
     value = row.get("outcome")
-    if value in OUTCOMES:
+    if value in (*OUTCOMES, "unresolved"):
         return value
     return "active"
 
@@ -353,6 +362,9 @@ def metric_accumulator():
         "requests": 0,
         "generation_requests": 0,
         "inference_dispatches": 0,
+        "inference_terminal": 0,
+        "inference_completed": 0,
+        "queue_declined": 0,
         "generation_completed": 0,
         "generation_rejected": 0,
         "generation_failed": 0,
@@ -362,6 +374,7 @@ def metric_accumulator():
         "failed": 0,
         "timed_out": 0,
         "active": 0,
+        "unresolved": 0,
         "flagged": 0,
         "rate_limit_exceeded": 0,
         "rate_limit_unavailable": 0,
@@ -407,10 +420,19 @@ def add_row(metrics: dict[str, Any], row: dict[str, Any]):
         metrics["generation_requests"] += 1
         if row_outcome in OUTCOMES:
             metrics[f"generation_{row_outcome}"] += 1
+        if queue_declined(row):
+            # Historical API outcomes remain failed, not rewritten as rejected.
+            if row_outcome != "rejected":
+                metrics["queue_declined"] += 1
+            return
         if row.get("inference_dispatched_at") is not None:
             metrics["inference_dispatches"] += 1
+            if row_outcome in ("completed", "failed", "timed_out"):
+                metrics["inference_terminal"] += 1
+                metrics["inference_completed"] += int(row_outcome == "completed")
             if row_latency is not None:
-                metrics["generation_latencies"].append(row_latency)
+                wait_ms = nonnegative_number(nested(row, "queue", "wait_ms"))
+                metrics["generation_latencies"].append(max(0, row_latency - wait_ms))
     durations = (
         ("model_total_durations_ns", "model_total_duration_ns"),
         ("model_load_durations_ns", "model_load_duration_ns"),
@@ -433,11 +455,6 @@ def rate(numerator: float, denominator: float) -> float | None:
 
 def public_metrics(metrics: dict[str, Any]):
     terminal = sum(metrics[name] for name in OUTCOMES)
-    inference_attempts = (
-        metrics["generation_completed"]
-        + metrics["generation_failed"]
-        + metrics["generation_timed_out"]
-    )
     latencies = metrics["latencies"]
     generation_latencies = metrics["generation_latencies"]
 
@@ -464,15 +481,16 @@ def public_metrics(metrics: dict[str, Any]):
         "requests": metrics["requests"],
         "terminal": terminal,
         "active": metrics["active"],
+        "unresolved": metrics["unresolved"],
         "outcomes": {name: metrics[name] for name in OUTCOMES},
         "flagged": metrics["flagged"],
         "rate_limits": {
             "exceeded": metrics["rate_limit_exceeded"],
             "unavailable": metrics["rate_limit_unavailable"],
         },
-        "success_rate": rate(metrics["generation_completed"], inference_attempts),
+        "success_rate": rate(metrics["inference_completed"], metrics["inference_terminal"]),
         "acceptance_rate": rate(
-            metrics["generation_requests"] - metrics["generation_rejected"],
+            metrics["generation_requests"] - metrics["generation_rejected"] - metrics["queue_declined"],
             metrics["generation_requests"],
         ),
         "generation": {
@@ -697,11 +715,10 @@ def _matches_identifier(value: Any, expected: str | None) -> bool:
     return str(value or "").strip().lower() == expected.strip().lower()
 
 
-def filter_requests(rows: list[dict[str, Any]], *, requested_outcome=None,
+def filter_requests(rows: Iterable[dict[str, Any]], *, requested_outcome=None,
                     user_id=None, course_id=None, key_id=None, model=None,
                     source=None, operation=None, flagged=None,
                     review_status=None, error_type=None):
-    filtered = []
     for row in rows:
         if requested_outcome and outcome(row) != requested_outcome:
             continue
@@ -740,15 +757,13 @@ def filter_requests(rows: list[dict[str, Any]], *, requested_outcome=None,
             row, "review", "status", default="unreviewed"
         )) != review_status:
             continue
-        filtered.append(row)
-    return filtered
+        yield row
 
 
 def recent_requests(rows: list[dict[str, Any]], window: str,
-                    start: datetime, end: datetime, limit: int, **filters):
-    filtered = filter_requests(rows, **filters)
+                    start: datetime, end: datetime, limit: int, *, matched=None):
     minimum = datetime.min.replace(tzinfo=timezone.utc)
-    filtered.sort(
+    rows.sort(
         key=lambda row: received_at(row) or minimum,
         reverse=True,
     )
@@ -756,21 +771,19 @@ def recent_requests(rows: list[dict[str, Any]], window: str,
         "window": window,
         "start": iso(start),
         "end": iso(end),
-        "matched": len(filtered),
+        "matched": len(rows) if matched is None else matched,
         "limit": limit,
-        "requests": [request_summary(row) for row in filtered[:limit]],
+        "requests": [request_summary(row) for row in rows[:limit]],
     }
 
 
-def request_detail(collection, request_id: str):
-    row = collection.find_one({"request_id": request_id})
-    if row is None:
-        row = collection.find_one({"_id": request_id})
+def request_detail(collection, request_id: str, *, threshold=None):
+    row = collection.find_one({"_id": request_id})
     if row is None:
         return None
     result = serialize_value(row)
     result["request_id"] = str(row.get("request_id") or row.get("_id"))
-    result["outcome"] = outcome(row)
+    result["outcome"] = outcome(classified_row(row, utc_now(), threshold or configured_threshold()))
     return result
 
 

@@ -15,6 +15,8 @@ COURSES_FILE = BACKEND_DIR / "seed-data" / "courses" / "courses.json"
 API_HISTORY_FILE = BACKEND_DIR / "seed-data" / "api_history.json"
 ALLOWED_THEME_PREFERENCES = {"light", "dark"}
 
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 if str(SEED_DATA_DIR) not in sys.path:

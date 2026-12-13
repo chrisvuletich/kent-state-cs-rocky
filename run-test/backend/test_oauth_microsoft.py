@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from unittest.mock import patch
+from pymongo.errors import AutoReconnect
 
 from backend.api_key_generator import generate_hidden_api_key_pair
 from test_support import BackendTestCase, main
@@ -355,7 +356,7 @@ class MicrosoftOAuthTests(BackendTestCase):
         )
         self.assertEqual(response.status_code, 403)
 
-    def test_session_user_endpoint_returns_user_by_email(self):
+    def test_preview_session_initializes_hidden_key_once(self):
         self._log("Looking up session user by email. Expecting seeded user payload.")
         response = self.client.get(
             "/auth/session-user",
@@ -372,8 +373,38 @@ class MicrosoftOAuthTests(BackendTestCase):
         self.assertEqual(default_key.get("owner_id"), str(saved.get("_id")).lower())
         self.assertTrue((default_key.get("key_id") or "").startswith("akid_"))
 
-    def test_session_user_reconciles_pending_course_member(self):
-        self._log("Creating pending course member by email, then resolving session user to trigger id/name reconciliation.")
+        with patch.object(main.api_keys, "find_one", side_effect=AssertionError):
+            self.assertEqual(self.client.get("/auth/session-user?email=admin.local@kent.edu").status_code, 200)
+
+    def test_preview_key_tracks_secret_changes_without_duplicate_keys(self):
+        email = "student.local@kent.edu"
+        path = "/auth/session-user?email=" + email
+        user = main.users.find_one({"email": email})
+        for secret in ("first-synthetic-secret", "rotated-synthetic-secret"):
+            with patch.dict("os.environ", {"ROCKY_HIDDEN_API_KEY_SECRET": secret}):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn("preview_key_version", response.json)
+                self.assertEqual(self._default_key_for_user(user)["hash"], self._expected_default_key_hash(user))
+        self.assertEqual(main.api_keys.count_documents({
+            "owner_id": str(user["_id"]), "key_scope": "user-default",
+        }), 1)
+
+    def test_session_refresh_only_reads_current_account(self):
+        email = "student.local@kent.edu"
+        with (patch.object(main, "settings", enable_preview_login=False),
+              patch.object(main.users, "find_one", wraps=main.users.find_one) as lookup,
+              patch.object(main, "reconcile_course_members_for_user", side_effect=AssertionError),
+              patch.object(main.auth_handlers, "ensure_default_api_key_for_user", side_effect=AssertionError)):
+            result = self.client.get("/auth/session-user", query_string={"email": email.upper()})
+            self.assertEqual(result.json["role"], "student")
+            lookup.assert_called_once_with({"email": email})
+            main.users.update_one({"email": email}, {"$set": {"is_active": False, "role": "instructor"}})
+            result = self.client.get("/auth/session-user", query_string={"email": email})
+            self.assertFalse(result.json["is_active"])
+            self.assertEqual(result.json["role"], "instructor")
+
+    def test_user_creation_reconciles_pending_course_member(self):
         self.client.post(
             "/courses/1/members",
             json={"members": [{"email": "new.student@kent.edu", "role": "student"}]},
@@ -393,12 +424,6 @@ class MicrosoftOAuthTests(BackendTestCase):
         )
         self.assertEqual(create_user_response.status_code, 200)
 
-        session_response = self.client.get(
-            "/auth/session-user",
-            query_string={"email": "new.student@kent.edu"},
-        )
-        self.assertEqual(session_response.status_code, 200)
-
         course = main.courses.find_one({"id": 1})
         self.assertIsNotNone(course)
         member = next(
@@ -412,6 +437,20 @@ class MicrosoftOAuthTests(BackendTestCase):
         self.assertIsNotNone(member)
         self.assertEqual(member.get("id"), main.users.find_one({"email": "new.student@kent.edu"}).get("id"))
         self.assertEqual(member.get("name"), "New Student")
+
+    def test_committed_user_creation_retries_roster_link_at_login(self):
+        email = "delayed@kent.edu"
+        self.client.post("/courses/1/members", headers=self.admin_headers, json={"members": [{"email": email}]})
+        with patch.object(main, "reconcile_course_members_for_user", side_effect=AutoReconnect("outage")):
+            result = self.client.post("/users", headers=self.admin_headers, json={
+                "email": email, "first_name": "Delayed", "last_name": "Student", "is_admin": False,
+            })
+        self.assertEqual(result.status_code, 200)
+        login = self.client.post("/auth/microsoft/login", json={
+            "email": email, "firstName": "Delayed", "lastName": "Student",
+        })
+        member = next(m for m in main.courses.find_one({"id": 1})["members"] if m.get("email") == email)
+        self.assertEqual(member["id"], login.json["user"]["id"])
 
     def test_microsoft_login_reconciles_pending_member_for_kent_user(self):
         self._log("Adding pending Kent member then logging in with Microsoft OAuth to verify course member id/name reconciliation.")

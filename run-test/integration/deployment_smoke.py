@@ -52,6 +52,8 @@ class SmokeConfig:
     include_queue_burst: bool = False
     telemetry_mongodb_uri: str = field(default="", repr=False)
     telemetry_db_name: str = ""
+    queue_burst_keys: tuple[str, ...] = field(default=(), repr=False)
+    include_owner_limit: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,10 +86,32 @@ def load_queue_evidence(
         client.admin.command("ping")
         return list(client[database_name]["telemetry_interactions"].find(
             {"_id": {"$in": request_ids}},
-            {"_id": 1, "state": 1, "outcome": 1, "queue": 1},
+            {"_id": 1, "state": 1, "outcome": 1, "queue": 1,
+             "actor.user_id": 1, "credential.owner_type": 1,
+             "course.course_id": 1, "course.group_id": 1},
         ))
     finally:
         client.close()
+
+
+def evidence_owner(record):
+    """Mirror the admission scope without displaying identities or storing tags."""
+    credential = record.get("credential")
+    if not isinstance(credential, dict):
+        return None
+    kind = credential.get("owner_type")
+    if kind == "group":
+        course = record.get("course")
+        if not isinstance(course, dict):
+            return None
+        cid, gid = course.get("course_id"), course.get("group_id")
+        if type(cid) is int and cid > 0 and isinstance(gid, str) and gid.strip():
+            return ("group", cid, gid.strip().lower())
+    if kind == "person" and isinstance(record.get("actor"), dict):
+        uid = record["actor"].get("user_id")
+        if isinstance(uid, str) and uid.strip():
+            return ("person", uid.strip().lower())
+    return None
 
 
 def normalize_base_url(value: str) -> str:
@@ -413,6 +437,7 @@ class DeploymentSmoke:
         )
         requested_checks = [
             ("generation", include_generation, self.check_generation),
+            ("owner limit", self.config.include_owner_limit, self.check_owner_limit),
             (
                 "streaming generation",
                 include_streaming,
@@ -454,7 +479,7 @@ class DeploymentSmoke:
             SmokeCheck(
                 f"{name} rate limit",
                 False,
-                "Skipped because no generation request was sent.",
+                "Rate-limit verification unavailable.",
             ),
         )
 
@@ -735,11 +760,56 @@ class DeploymentSmoke:
             rate_limit_check,
         )
 
+    def check_owner_limit(self, model):
+        """Opt-in check for the default two-ticket policy, on an idle deployment."""
+        barrier = Barrier(3)
+
+        def submit(_):
+            barrier.wait()
+            with self.burst_request(
+                f"{self.config.base_url}/v1/responses",
+                headers=self.auth_headers,
+                json={"model": model.model_id, "input": DEFAULT_PROMPT, "store": False},
+                timeout=self.config.timeout_seconds,
+            ) as response:
+                payload = response_payload(response)
+                completed = response.status_code == 200 and self.completed_json_check(
+                    "owner limit", response, payload, model.model_id).passed
+                busy = (response.status_code == 503 and (payload.get("error") or {}).get("code") == "model_busy"
+                        and bool(response_header(response, "Retry-After")))
+                return request_id_for(response), completed, busy
+
+        try:
+            with ThreadPoolExecutor(3) as pool:
+                results = list(pool.map(submit, range(3)))
+            ids = [r[0] for r in results]
+            if not all(ids) or len(set(ids)) != 3 or sum(r[1] for r in results) != 2 or sum(r[2] for r in results) != 1:
+                return self.skipped_generation_checks("owner limit", "Expected two completions and one busy response.")
+            records = self.queue_evidence_loader(self.config.telemetry_mongodb_uri,
+                                                 self.config.telemetry_db_name, ids)
+            owners = {evidence_owner(row) for row in records}
+            statuses = {row["_id"]: (row.get("queue") or {}).get("status") for row in records}
+            if None in owners or len(owners) != 1 or not all(
+                statuses.get(rid) in (("queue_owner_full",) if busy else ("not_queued", "admitted"))
+                for rid, _, busy in results
+            ):
+                return self.skipped_generation_checks("owner limit", "Owner admission evidence did not match.")
+        except Exception as error:
+            return self.skipped_generation_checks("owner limit", f"Verification failed: {type(error).__name__}.")
+
+        recovery, rate = self.check_generation(model)
+        detail = "Owner cap confirmed. Recovery " + ("succeeded." if recovery.passed else "failed.")
+        return (SmokeCheck("owner limit", recovery.passed, detail),
+                SmokeCheck("owner limit recovery rate limit", rate.passed, rate.detail))
+
     def check_queue_burst(
         self,
         model: ModelInfo,
     ) -> tuple[SmokeCheck, SmokeCheck]:
         """Submit one synchronized six-client burst through the public API."""
+        keys = self.config.queue_burst_keys
+        if len(keys) != QUEUE_BURST_REQUESTS or len(set(keys)) != QUEUE_BURST_REQUESTS:
+            return self.skipped_generation_checks("queue burst", "Need six distinct test keys.")
         start_barrier = Barrier(QUEUE_BURST_REQUESTS)
         burst_started = time.monotonic()
 
@@ -750,7 +820,7 @@ class DeploymentSmoke:
                 response = self.burst_request(
                     f"{self.config.base_url}/v1/responses",
                     headers={
-                        **self.auth_headers,
+                        "Authorization": f"Bearer {keys[index]}",
                         "Content-Type": "application/json",
                     },
                     json={
@@ -888,6 +958,10 @@ class DeploymentSmoke:
                 f"{QUEUE_BURST_REQUESTS} correlated telemetry records."
             )
 
+        owners = {evidence_owner(record) for record in records_by_id.values()}
+        if None in owners or len(owners) != QUEUE_BURST_REQUESTS:
+            return False, "Expected six distinct verified queue owners."
+
         admitted = 0
         immediate = 0
         maximum_wait_ms = 0
@@ -969,12 +1043,20 @@ def build_config(args: argparse.Namespace) -> SmokeConfig:
         raise ValueError("--timeout must be greater than zero.")
     telemetry_mongodb_uri = os.getenv("ROCKY_LIVE_MONGODB_URI", "").strip()
     telemetry_db_name = os.getenv("ROCKY_LIVE_DB_NAME", "").strip()
-    if args.include_queue_burst and (
+    if (args.include_queue_burst or args.include_owner_limit) and (
         not telemetry_mongodb_uri or not telemetry_db_name
     ):
         raise ValueError(
-            "ROCKY_LIVE_MONGODB_URI and ROCKY_LIVE_DB_NAME are required for queue-burst evidence."
+            "ROCKY_LIVE_MONGODB_URI and ROCKY_LIVE_DB_NAME are required for queue-burst evidence or owner checks."
         )
+    queue_burst_keys = ()
+    if args.include_queue_burst:
+        queue_burst_keys = (api_key, *os.getenv("ROCKY_QUEUE_EXTRA_KEYS", "").split())
+        if len(queue_burst_keys) != QUEUE_BURST_REQUESTS or len(set(queue_burst_keys)) != QUEUE_BURST_REQUESTS:
+            raise ValueError(
+                "Set ROCKY_QUEUE_EXTRA_KEYS to five additional space-separated keys "
+                "for different test owners."
+            )
     return SmokeConfig(
         base_url=base_url,
         api_key=api_key,
@@ -985,8 +1067,10 @@ def build_config(args: argparse.Namespace) -> SmokeConfig:
         include_image=args.include_image,
         include_advertised=args.include_advertised,
         include_queue_burst=args.include_queue_burst,
+        include_owner_limit=args.include_owner_limit,
         telemetry_mongodb_uri=telemetry_mongodb_uri,
         telemetry_db_name=telemetry_db_name,
+        queue_burst_keys=queue_burst_keys,
     )
 
 
@@ -1039,6 +1123,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "queue admission."
         ),
     )
+    parser.add_argument("--include-owner-limit", action="store_true",
+                        help="Check the default two-ticket owner cap and recovery with four audited requests.")
     return parser.parse_args(argv)
 
 

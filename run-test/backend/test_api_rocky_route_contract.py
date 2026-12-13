@@ -2047,6 +2047,7 @@ class ApiRockyRouteContractTests(unittest.TestCase):
                 "queued_bytes": 300,
                 "max_active_requests": 1,
                 "max_waiting_requests": 12,
+                "max_per_owner": 2,
                 "max_queued_bytes": 67108864,
                 "private": "must not survive",
             },
@@ -2098,6 +2099,7 @@ class ApiRockyRouteContractTests(unittest.TestCase):
             "queued_bytes": 300,
             "max_active_requests": 1,
             "max_waiting_requests": 12,
+            "max_per_owner": 2,
             "max_queued_bytes": 67108864,
         })
         self.assertTrue(response.get_json()["queue_configuration_matches"])
@@ -2215,9 +2217,8 @@ class ApiRockyRouteContractTests(unittest.TestCase):
             "active_requests": 0,
             "waiting_requests": 0,
             "queued_bytes": 0,
-            "max_active_requests": 8,
-            "max_waiting_requests": 0,
-            "max_queued_bytes": 0,
+            **self.api.expected_granite_queue_limits(),
+            "max_per_owner": 3,
         }
         granite_response = Mock(status_code=200)
         granite_response.json.return_value = {
@@ -2226,6 +2227,7 @@ class ApiRockyRouteContractTests(unittest.TestCase):
             "capabilities": {
                 "supports_streaming": False,
                 "supports_image_input": False,
+                "generation": self.api.generation_policy_capabilities(),
             },
             "timeouts": granite_timeout_payload(self.api),
             "queue": mismatched_queue,

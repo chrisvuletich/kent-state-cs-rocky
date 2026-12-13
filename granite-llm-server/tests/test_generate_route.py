@@ -17,6 +17,7 @@ from app.inference_queue import (
     ADMITTED,
     QUEUE_FULL,
     QUEUE_MEMORY_FULL,
+    QUEUE_OWNER_FULL,
     TIMED_OUT,
     WAITING,
     InferenceQueue,
@@ -243,11 +244,49 @@ class TestGenerateRoute(unittest.TestCase):
         self.assertEqual(accepted.status_code, 200)
         mock_post.assert_called_once()
 
+    def test_production_requires_valid_owner_before_admission(self):
+        with (patch.object(granite_main, "APP_ENV", "production"),
+              patch.object(granite_main, "GRANITE_AUTH_TOKEN", "test-token"),
+              patch.object(granite_main, "INFERENCE_QUEUE") as queue):
+            for tag in (None, "", "student@example.org", "x" * 64, "a" * 65):
+                headers = {"X-Rocky-Granite-Token": "test-token"}
+                if tag is not None:
+                    headers["X-Rocky-Queue-Owner"] = tag
+                result = self.client.post("/generate", json=granite_payload(), headers=headers)
+                self.assertEqual(result.status_code, 400)
+            queue.request_slot.assert_not_called()
+
+    def test_stream_and_buffered_requests_share_limit_until_disconnect(self):
+        queue = InferenceQueue(max_active_requests=1, max_waiting_requests=4,
+                               max_per_owner=1, max_queued_bytes=4096, wait_timeout_seconds=30)
+        headers = {"X-Rocky-Queue-Owner": "a" * 64}
+        stream = {**granite_payload(), "stream": True}
+        with (patch.object(granite_main, "INFERENCE_QUEUE", queue),
+              patch.object(granite_main, "ENABLE_STREAMING", True),
+              patch.object(granite_main, "call_ollama_chat_stream") as upstream):
+            active = self.client.post("/generate", json=stream, headers=headers, buffered=False)
+            self.assertEqual(active.status_code, 200)
+            for payload in (granite_payload(), stream):
+                result = self.client.post("/generate", json=payload, headers=headers)
+                self.assertEqual(result.status_code, 503)
+                self.assertEqual(result.json["telemetry"]["queue"]["status"], QUEUE_OWNER_FULL)
+                self.assertNotIn("a" * 64, result.get_data(as_text=True))
+            other = self.client.post("/generate", json=stream, buffered=False,
+                                     headers={"X-Rocky-Queue-Owner": "b" * 64})
+            self.assertEqual(queue.snapshot().waiting_requests, 1)
+            other.close()
+            active.close()
+            self.assertEqual(queue.snapshot().waiting_requests, 0)
+            self.assertEqual(queue.snapshot().active_requests, 0)
+            self.assertTrue(queue.request_slot(1, owner_tag="a" * 64).release())
+            upstream.assert_not_called()
+
     def test_generate_returns_safe_retryable_queue_rejections(self):
         request_body = encode_json(granite_payload())
         for status, expected_reason in (
             (QUEUE_FULL, "queue_full"),
             (QUEUE_MEMORY_FULL, "queue_memory_full"),
+            (QUEUE_OWNER_FULL, "queue_owner_full"),
             (TIMED_OUT, "queue_timeout"),
         ):
             with self.subTest(status=status):
@@ -273,7 +312,7 @@ class TestGenerateRoute(unittest.TestCase):
                     "queued_bytes_on_arrival": 0,
                 })
                 self.assertEqual(response.headers["Retry-After"], "2")
-                queue.request_slot.assert_called_once_with(len(request_body))
+                queue.request_slot.assert_called_once_with(len(request_body), owner_tag="local")
                 ticket.wait.assert_called_once_with()
                 ticket.release.assert_not_called()
 
@@ -307,7 +346,7 @@ class TestGenerateRoute(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        queue.request_slot.assert_called_once_with(len(request_body))
+        queue.request_slot.assert_called_once_with(len(request_body), owner_tag="local")
         ticket.wait.assert_called_once_with()
         begin.assert_called_once_with()
         end.assert_called_once_with()
@@ -445,6 +484,7 @@ class TestGenerateRoute(unittest.TestCase):
         queue = InferenceQueue(
             max_active_requests=1,
             max_waiting_requests=6,
+            max_per_owner=2,
             max_queued_bytes=64 * 1024,
             wait_timeout_seconds=2,
         )
@@ -484,6 +524,7 @@ class TestGenerateRoute(unittest.TestCase):
                     response = client.post(
                         "/generate",
                         json=granite_payload(f"burst-{index}"),
+                        headers={"X-Rocky-Queue-Owner": f"{index:064x}"},
                     )
                     responses[index] = (
                         response.status_code,
@@ -937,6 +978,7 @@ class TestGenerateRoute(unittest.TestCase):
             "queued_bytes": 200,
             "max_active_requests": 1,
             "max_waiting_requests": 2,
+            "max_per_owner": 0,
             "max_queued_bytes": 4096,
         })
         active.release()

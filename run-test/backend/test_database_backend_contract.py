@@ -73,6 +73,19 @@ def settings_for(*, app_env: str, db_backend: str, mongodb_uri: str) -> Settings
 
 
 class DatabaseBackendContractTests(unittest.TestCase):
+    def test_required_lookup_index_failure_stops_both_services(self):
+        collections = storage.collections_from_db(FakeDatabase())
+        with patch.object(collections.api_history, "create_index", side_effect=RuntimeError("sensitive")):
+            with self.assertRaisesRegex(RuntimeError, "Required index unavailable on api_history") as error:
+                storage.ensure_indexes(collections)
+            self.assertNotIn("sensitive", str(error.exception))
+        with (patch.object(api_rocky, "DB_BACKEND", "mongodb"),
+              patch.object(api_rocky, "courses_col", collections.courses),
+              patch.object(collections.courses, "create_index", side_effect=RuntimeError("sensitive"))):
+            with self.assertRaisesRegex(RuntimeError, "Required index unavailable on courses") as error:
+                api_rocky.ensure_chat_indexes()
+            self.assertNotIn("sensitive", str(error.exception))
+
     def test_api_database_skip_defaults_to_disabled(self):
         with patch.dict(
             os.environ,

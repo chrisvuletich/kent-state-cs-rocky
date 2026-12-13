@@ -75,7 +75,7 @@ def course_key_query(key):
     return None
 
 
-def key_is_active(key, courses=None, users=None, *, course=None):
+def key_is_active(key, courses=None, users=None, *, course=None, accounts=None):
     """Fail closed on missing course policy; storage errors propagate to callers.
 
     Existing keys disabled for `course`/`limit` are evaluated using current
@@ -129,8 +129,11 @@ def key_is_active(key, courses=None, users=None, *, course=None):
     if key.get("owner_revision", 0) != owner_revision(course, owner_type, owner_id):
         return False
     owner = None
-    if owner_type == "person" and users is not None:
-        owner = users.find_one({"id": owner_id}) or users.find_one({"email": owner_id})
+    if owner_type == "person" and (users is not None or accounts is not None):
+        if accounts is not None:
+            owner = accounts.get(owner_id)
+        else:
+            owner = users.find_one({"id": owner_id}) or users.find_one({"email": owner_id})
         if owner and owner.get("is_active", True) is not True:
             return False
         if key.get("account_revision", 0) != (owner or {}).get("account_revision", 0):

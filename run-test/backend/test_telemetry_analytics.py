@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from test_support import BackendTestCase, main
 
@@ -121,6 +122,7 @@ class TelemetryAnalyticsEndpointTests(BackendTestCase):
             "interactions_failed_total": 5,
             "interactions_timed_out_total": 2,
             "active_requests": 4,
+            "registered_users": 9000,
             "prompt_tokens_total": 1_200,
             "output_tokens_total": 800,
             "request_latency_ms_total": 1_000,
@@ -133,10 +135,88 @@ class TelemetryAnalyticsEndpointTests(BackendTestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()
         self.assertEqual(payload["active_requests"], 1)
+        self.assertEqual(payload["registered_users"], main.users.count_documents({}))
         self.assertEqual(payload["lifetime"]["requests"], 90)
         self.assertEqual(payload["lifetime"]["usage"]["input_tokens"], 1_200)
         self.assertEqual(payload["lifetime"]["latency_ms"]["average"], 250.0)
         self.assertEqual(payload["last_model"], "granite-test")
+
+    def test_unresolved_classification_is_shared_and_never_persisted(self):
+        main.telemetry_interactions.delete_many({})
+        student = self.seeded_user_ids["student.local@kent.edu"]
+        main.telemetry_interactions.insert_many([
+            self.row("stalled", 20, user=student),
+            self.row("running", 1, user=student),
+            self.row("finished", 20, "completed", user=student),
+        ])
+
+        def get(path, headers=None):
+            response = self.client.get("/analytics/" + path, headers=headers or self.admin_headers)
+            self.assertEqual(response.status_code, 200)
+            return response.json
+
+        for snapshot in (get("current"), get("my-usage", self.student_headers)):
+            self.assertEqual((snapshot["active_requests"], snapshot["unresolved_interactions"]), (1, 1))
+        summary = get("summary")
+        self.assertEqual((summary["active"], summary["unresolved"], summary["terminal"]), (1, 1, 1))
+        self.assertEqual(get("requests?outcome=active")["matched"], 1)
+        self.assertEqual(get("requests?outcome=unresolved")["requests"][0]["request_id"], "stalled")
+        self.assertEqual(get("requests/stalled")["outcome"], "unresolved")
+        self.assertEqual(get("export?outcome=unresolved")["records"][0]["outcome"], "unresolved")
+        self.assertEqual(sum(b["unresolved"] for b in get("timeseries")["buckets"]), 1)
+        self.assertNotIn("outcome", main.telemetry_interactions.find_one({"_id": "stalled"}))
+
+    def test_queue_failures_are_api_traffic_but_not_inference(self):
+        main.telemetry_interactions.delete_many({})
+        for status in ("queue_full", "queue_memory_full", "queue_owner_full", "timed_out", "cancelled"):
+            row = self.row(status, 2, "failed", tokens=(0, 0), latency=1000)
+            row["queue"] = {"status": status}
+            main.telemetry_interactions.insert_one(row)
+        busy = self.row("busy", 2, "failed", tokens=(0, 0), latency=50)
+        busy["error_type"] = "busy"
+        admitted = self.row("admitted", 2, "timed_out", latency=300)
+        admitted["queue"] = {"status": "admitted", "wait_ms": 80}
+        main.telemetry_interactions.insert_many([busy, admitted, self.row("ok", 2, "completed")])
+        result = self.client.get("/analytics/summary", headers=self.admin_headers).json
+        self.assertEqual(result["outcomes"]["failed"], 6)
+        self.assertEqual(result["api_latency_ms"]["samples"], 8)
+        self.assertEqual(result["generation"]["inference_dispatches"], 2)
+        self.assertEqual(result["latency_ms"]["average"], 160)
+        self.assertEqual(result["success_rate"], 0.5)
+        self.assertEqual(result["acceptance_rate"], 0.25)
+
+    def test_export_counts_only_matches_and_bounds_content(self):
+        url = "/analytics/export?limit=1&flagged=true"
+        result = self.client.get(url, headers=self.admin_headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json["records"][0]["request_id"], "req_complete_2")
+        with patch.object(main.content_handlers, "MAX_EXPORT_BYTES", 50):
+            self.assertEqual(self.client.get(url, headers=self.admin_headers).status_code, 413)
+        with patch.object(main.telemetry_interactions, "find", side_effect=AssertionError):
+            self.assertEqual(self.client.get("/analytics/export?flagged=x", headers=self.admin_headers).status_code, 400)
+
+    def test_export_does_not_mix_changed_content_with_stale_metadata(self):
+        original = main.telemetry_interactions.find
+
+        def change_review(query, **kwargs):
+            if "_id" in query:
+                main.telemetry_interactions.update_one(
+                    {"_id": query["_id"]["$in"][0]}, {"$set": {"review.version": 7}}
+                )
+            return original(query, **kwargs)
+
+        with patch.object(main.telemetry_interactions, "find", side_effect=change_review):
+            response = self.client.get("/analytics/export?flagged=true", headers=self.admin_headers)
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("Content-Disposition", response.headers)
+
+    def test_exports_do_not_return_content_when_audit_is_unavailable(self):
+        with patch.object(main.api_history, "insert_one", side_effect=RuntimeError("private")):
+            for path in ("/analytics/export", "/audit/export"):
+                response = self.client.get(path, headers=self.admin_headers)
+                self.assertEqual(response.status_code, 503)
+                self.assertNotIn("private", response.get_data(as_text=True))
+                self.assertNotIn("Content-Disposition", response.headers)
 
     def test_my_usage_is_scoped_to_authenticated_user(self):
         student_id = self.seeded_user_ids["student.local@kent.edu"]

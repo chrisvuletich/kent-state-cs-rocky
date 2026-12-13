@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from app.inference_queue import (
     ADMITTED,
     CANCELLED,
     QUEUE_FULL,
     QUEUE_MEMORY_FULL,
+    QUEUE_OWNER_FULL,
     TIMED_OUT,
     WAITING,
     InferenceQueue,
@@ -30,6 +32,7 @@ def make_queue(
     max_active=1,
     max_waiting=4,
     max_bytes=1024,
+    max_per_owner=0,
     wait_seconds=30,
     clock=None,
 ):
@@ -37,6 +40,7 @@ def make_queue(
         max_active_requests=max_active,
         max_waiting_requests=max_waiting,
         max_queued_bytes=max_bytes,
+        max_per_owner=max_per_owner,
         wait_timeout_seconds=wait_seconds,
         **({"clock_ns": clock} if clock is not None else {}),
     )
@@ -49,6 +53,8 @@ class InferenceQueueTests(unittest.TestCase):
             {"max_active_requests": True},
             {"max_waiting_requests": -1},
             {"max_queued_bytes": -1},
+            {"max_per_owner": -1},
+            {"max_per_owner": True},
             {"wait_timeout_seconds": -0.1},
             {"wait_timeout_seconds": float("nan")},
             {"wait_timeout_seconds": "30"},
@@ -129,6 +135,63 @@ class InferenceQueueTests(unittest.TestCase):
 
         waiting_two.release()
         waiting_three.release()
+        self.assertEqual(queue.snapshot().active_requests, 0)
+
+    def test_owner_limit_counts_waiting_and_active_without_reordering(self):
+        queue = make_queue(max_per_owner=2)
+        first = queue.request_slot(1, owner_tag="a")
+        second = queue.request_slot(2, owner_tag="a")
+        rejected = queue.request_slot(5, owner_tag="a")
+        self.assertEqual(rejected.wait(), QUEUE_OWNER_FULL)
+        self.assertEqual(rejected.snapshot().wait_ms, 0)
+        self.assertIsNone(rejected.snapshot().initial_position)
+        self.assertFalse(rejected.cancel())
+        self.assertFalse(rejected.release())
+        self.assertEqual(queue.snapshot().queued_bytes, 2)
+        other = queue.request_slot(3, owner_tag="b")
+        self.assertEqual(other.snapshot().initial_position, 2)
+        first.release()
+        self.assertEqual(second.wait(0), ADMITTED)
+        retry = queue.request_slot(1, owner_tag="a")
+        self.assertEqual(retry.wait(0), WAITING)
+        self.assertEqual(queue.request_slot(1, owner_tag="a").wait(0), QUEUE_OWNER_FULL)
+        second.release()
+        self.assertEqual(other.wait(0), ADMITTED)
+        other.release()
+        self.assertTrue(retry.release())
+        self.assertEqual(queue.snapshot().queued_bytes, 0)
+
+    def test_cancel_and_timeout_restore_owner_allowance(self):
+        clock = FakeClock()
+        queue = make_queue(max_per_owner=1, clock=clock)
+        first = queue.request_slot(1, owner_tag="a")
+        self.assertTrue(queue.request_slot(2, owner_tag="b").cancel())
+        waiting = queue.request_slot(3, owner_tag="b")
+        self.assertEqual(waiting.wait(0), WAITING)
+        clock.advance_seconds(30)
+        replacement = queue.request_slot(4, owner_tag="b")
+        self.assertEqual(waiting.wait(0), TIMED_OUT)
+        self.assertEqual(queue.snapshot().queued_bytes, 4)
+        first.release()
+        self.assertTrue(replacement.release())
+
+    def test_simultaneous_submissions_cannot_take_another_owners_slot(self):
+        queue = make_queue(max_active=2, max_per_owner=1)
+        start = threading.Barrier(8)
+
+        def submit(_):
+            start.wait(timeout=3)
+            return queue.request_slot(1, owner_tag="a")
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            tickets = list(pool.map(submit, range(8)))
+        statuses = [t.wait(0) for t in tickets]
+        self.assertEqual(statuses.count(ADMITTED), 1)
+        self.assertEqual(statuses.count(QUEUE_OWNER_FULL), 7)
+        other = queue.request_slot(1, owner_tag="b")
+        self.assertEqual(other.wait(0), ADMITTED)
+        other.release()
+        self.assertEqual(sum(t.release() for t in tickets), 1)
         self.assertEqual(queue.snapshot().active_requests, 0)
 
     def test_waiting_request_count_is_bounded(self):

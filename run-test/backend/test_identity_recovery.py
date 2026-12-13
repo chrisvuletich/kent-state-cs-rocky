@@ -170,6 +170,14 @@ class RosterRecoveryTests(BackendTestCase):
         super().setUp()
         self.uid = self.seeded_user_ids[self.email]
 
+    def login(self):
+        previous = main.settings.enable_microsoft_oauth
+        object.__setattr__(main.settings, "enable_microsoft_oauth", True)
+        self.addCleanup(object.__setattr__, main.settings, "enable_microsoft_oauth", previous)
+        return self.client.post("/auth/microsoft/login", json={
+            "email": self.email, "firstName": "Test", "lastName": "Student",
+        })
+
     def create(self, members):
         return self.client.post("/courses", headers=self.admin_headers, json={
             "name": "Test course", "instructorId": self.seeded_user_ids["instructor.local@kent.edu"],
@@ -198,7 +206,7 @@ class RosterRecoveryTests(BackendTestCase):
     def test_conflicted_roster_does_not_block_other_courses(self):
         main.courses.update_one({"id": 1}, {"$set": {"members": [dict(id=self.uid, email="other@kent.edu")]}})
         main.courses.update_one({"id": 3}, {"$set": {"members": [dict(email=self.email)]}})
-        result = self.client.get("/auth/session-user", query_string={"email": self.email})
+        result = self.login()
         self.assertEqual(result.status_code, 200)
         self.assertEqual(main.courses.find_one({"id": 1})["members"][0]["email"], "other@kent.edu")
         self.assertEqual(main.courses.find_one({"id": 3})["members"][0]["id"], self.uid)
@@ -207,7 +215,7 @@ class RosterRecoveryTests(BackendTestCase):
         for owner in (self.uid, self.email):
             main.api_keys.insert_one(dict(owner_id=owner, owner_type="person", course_id=3, slot_index=7,
                                           deleted_at="yesterday"))
-        result = self.client.get("/auth/session-user", query_string={"email": self.email})
+        result = self.login()
         self.assertEqual(result.status_code, 200)
         self.assertEqual(main.api_keys.count_documents({"course_id": 3, "slot_index": 7}), 2)
 

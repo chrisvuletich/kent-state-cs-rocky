@@ -13,6 +13,7 @@ import requests
 from pymongo import MongoClient
 from run_env import normalize_chat_api_urls
 from rocky_common.reasoning import default_efforts
+from rocky_common.telemetry_policy import unresolved_after_seconds
 
 
 VALID_APP_ENVS = {"development", "testing", "production"}
@@ -136,6 +137,7 @@ def configured_queue_limits() -> dict[str, int] | None:
     settings = {
         "max_active_requests": ("ROCKY_GRANITE_MAX_CONCURRENT", 1),
         "max_waiting_requests": ("ROCKY_GRANITE_QUEUE_CAPACITY", 12),
+        "max_per_owner": ("ROCKY_GRANITE_QUEUE_MAX_PER_OWNER", 2),
         "max_queued_bytes": ("ROCKY_GRANITE_QUEUE_MAX_BYTES", 64 * 1024 * 1024),
     }
     values: dict[str, int] = {}
@@ -558,6 +560,7 @@ class RockyDoctor:
             "ROCKY_MODELS_RATE_LIMIT_PER_MINUTE": (120, 1, None),
             "ROCKY_GRANITE_MAX_CONCURRENT": (1, 1, None),
             "ROCKY_GRANITE_QUEUE_CAPACITY": (12, 0, None),
+            "ROCKY_GRANITE_QUEUE_MAX_PER_OWNER": (2, 0, None),
             "ROCKY_GRANITE_QUEUE_MAX_BYTES": (64 * 1024 * 1024, 0, None),
             "ROCKY_GRANITE_MAX_REQUEST_BYTES": (10 * 1024 * 1024, 1, None),
             "ROCKY_MONGODB_CONNECT_ATTEMPTS": (10, 1, None),
@@ -712,6 +715,10 @@ class RockyDoctor:
             else:
                 parsed_floats[name] = value
 
+        try:
+            unresolved_after_seconds()
+        except RuntimeError as error:
+            errors.append(str(error))
         timeout_names = (
             "ROCKY_GRANITE_TIMEOUT_SECONDS",
             "ROCKY_OLLAMA_TIMEOUT_SECONDS",

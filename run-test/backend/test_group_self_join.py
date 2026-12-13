@@ -292,14 +292,19 @@ class GroupSelfJoinTests(BackendTestCase):
         main.courses.replace_one({"_id": course["_id"]}, course)
         user = main.users.find_one({"email": "student.local@kent.edu"})
 
+        joined = False
+
         def race(collection, before, after):
-            self.assertEqual(self._join().status_code, 200)
+            nonlocal joined
+            if not joined:
+                joined = True
+                self.assertEqual(self._join().status_code, 200)
             return save_course_changes(collection, before, after)
 
         with patch.object(course_actions, "save_course_changes", side_effect=race):
             course_actions.reconcile_course_members_for_user(main.courses, user)
         pending = next(member for member in self._course()["members"] if member["email"] == "student.local@kent.edu")
-        self.assertIsNone(pending["id"])
+        self.assertEqual(pending["id"], user["id"])
         self.assertEqual(self._group()["memberIds"], ["student.local@kent.edu"])
-        self.assertEqual(course_actions.reconcile_course_members_for_user(main.courses, user), 1)
+        self.assertEqual(course_actions.reconcile_course_members_for_user(main.courses, user), 0)
         self.assertEqual(self._group()["memberIds"], ["student.local@kent.edu"])

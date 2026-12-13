@@ -283,6 +283,68 @@ class ApiTelemetryTests(unittest.TestCase):
         self.assertEqual(row["request"]["body"]["input"], prompt)
         self.assertEqual(row["response"]["output_text"], output)
 
+    def test_pending_email_handout_shares_personal_and_web_queue_without_rewriting_key(self):
+        uid, email = "private-user-id", "private.user@kent.edu"
+        rocky.users_col.insert_one({"id": uid, "email": email})
+        rocky.api_keys_col.update_one({"key_id": "akid_test_person"}, {"$set": {"owner_id": email}})
+        with rocky.app.test_request_context(headers={
+            "X-Rocky-Internal-Secret": rocky.INTERNAL_PROXY_SECRET, "X-Rocky-User-Id": uid,
+        }):
+            key = rocky.get_key_doc(self.key)
+            self.assertEqual(key["owner_id"], email)
+            self.assertEqual(rocky.queue_owner_tag(key), rocky.queue_owner_tag({"owner_id": uid}))
+            self.assertEqual(rocky.queue_owner_tag(key), rocky.queue_owner_tag({"key_scope": "user-default"}))
+            self.assertEqual(rocky.telemetry_identity_record(key)["actor"]["user_id"], uid)
+        rocky.users_col.update_one({"id": uid}, {"$set": {"is_active": False}})
+        self.assertIsNone(rocky.get_key_doc(self.key))
+
+    def test_owner_tags_follow_people_and_course_groups_not_credentials(self):
+        person = {"owner_id": "Student-A", "key_id": "slot-1"}
+        group = {"owner_type": "group", "owner_id": "student-a", "course_id": 1}
+        with rocky.app.test_request_context(headers={
+            "X-Rocky-Internal-Secret": rocky.INTERNAL_PROXY_SECRET,
+            "X-Rocky-User-Id": "student-a",
+        }):
+            tag = rocky.queue_owner_tag(person)
+            self.assertEqual(tag, rocky.queue_owner_tag({**person, "key_id": "slot-2", "course_id": 2}))
+            self.assertEqual(tag, rocky.queue_owner_tag({"key_scope": "service"}))
+            self.assertEqual(tag, rocky.queue_owner_tag({"key_scope": "user-default"}))
+            self.assertNotEqual(tag, rocky.queue_owner_tag({"owner_id": "student-b"}))
+            self.assertNotEqual(tag, rocky.queue_owner_tag(group))
+            self.assertNotEqual(rocky.queue_owner_tag(group),
+                                rocky.queue_owner_tag({**group, "course_id": 2}))
+            self.assertEqual(rocky.queue_owner_tag(group),
+                             rocky.queue_owner_tag({**group, "key_id": "another"}))
+
+    @patch.object(rocky, "ENABLE_STREAMING", True)
+    @patch.object(rocky.requests, "post")
+    def test_both_transports_send_private_owner_and_return_safe_busy(self, post):
+        queue = {**QUEUE_TELEMETRY, "status": "queue_owner_full"}
+        del queue["initial_position"]
+        body = {"error": {"type": "model_busy", "queue_reason": "queue_owner_full"},
+                "telemetry": {"queue": {**queue, "owner_tag": "private"}}}
+        post.return_value = granite(body, 503)
+        post.return_value.iter_content.return_value = [json.dumps(body).encode()]
+        tags = []
+        for stream in (False, True):
+            response = self.client.post("/v1/responses", json={
+                "model": rocky.PUBLIC_MODEL, "input": "hello", "stream": stream, "store": False,
+            }, headers={"Authorization": f"Bearer {self.key}",
+                        "X-Rocky-Queue-Owner": ("f" if stream else "a") * 64})
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json["error"]["code"], "model_busy")
+            self.assertEqual(response.headers["Retry-After"], "2")
+            sent = post.call_args.kwargs
+            tag = sent["headers"]["X-Rocky-Queue-Owner"]
+            self.assertRegex(tag, r"^[a-f0-9]{64}$")
+            self.assertNotIn(tag, str(sent["json"]))
+            self.assertNotIn(tag, str(response.json))
+            tags.append(tag)
+        self.assertEqual(tags[0], tags[1])
+        self.assertEqual([r["queue"] for r in self.rows()], [queue, queue])
+        self.assertTrue(all("inference_dispatched_at" not in row for row in self.rows()))
+        self.assertNotIn(tags[0], str(self.rows()))
+
     def test_queue_telemetry_is_strictly_sanitized(self):
         valid = {
             **QUEUE_TELEMETRY,
@@ -344,6 +406,32 @@ class ApiTelemetryTests(unittest.TestCase):
             rocky.telemetry_current_col.find_one({})["active_requests"],
             0,
         )
+
+    def test_stream_ending_before_start_does_not_count_as_inference(self):
+        stream = rocky.GraniteEventStream(Mock(), iter([]), [0], rocky.INFERENCE_MODEL)
+        with (patch.object(rocky, "ENABLE_STREAMING", True),
+              patch.object(rocky, "request_ai_stream", return_value=stream)):
+            response = self.post(stream=True)
+            response.get_data()
+            response.close()
+        row = self.rows()[0]
+        self.assertEqual(row["outcome"], "failed")
+        self.assertIsNone(row.get("inference_dispatched_at"))
+
+    def test_truncated_or_disconnected_stream_retains_inference_evidence(self):
+        for partial, disconnect in ((False, False), (True, False), (True, True)):
+            stream = granite_stream([{"type": "delta", "text": "Partial"}] if partial else [])
+            with (patch.object(rocky, "ENABLE_STREAMING", True),
+                  patch.object(rocky, "request_ai_stream", return_value=stream)):
+                response = self.post(stream=True)
+                for frame in response.response:
+                    if disconnect and b"Partial" in frame:
+                        break
+                response.close()
+            row = rocky.telemetry_interactions_col.find_one({"_id": response.headers["x-request-id"]})
+            self.assertEqual(row["outcome"], "failed")
+            self.assertEqual(row["error_type"], "client_disconnected" if disconnect else "bad_response")
+            self.assertIsNotNone(row.get("inference_dispatched_at"))
 
     def test_streaming_failure_audits_partial_output_and_timeout(self):
         stream = granite_stream([
@@ -716,7 +804,7 @@ class ProjectionTests(unittest.TestCase):
             {"_id": "active", "state": "received",
              "received_at": self.now - timedelta(seconds=10)},
             {"_id": "unresolved", "state": "received",
-             "received_at": self.now - timedelta(seconds=300)},
+             "received_at": self.now - timedelta(seconds=400)},
             {"_id": "expired", "state": "terminal",
              "received_at": self.now - timedelta(days=8)},
         ])
@@ -755,7 +843,7 @@ class ProjectionTests(unittest.TestCase):
             }})
 
         racing = Mock()
-        racing.find.side_effect = lambda query: (
+        racing.find.side_effect = lambda query, **options: (
             receive(), self.interactions.find(query)
         )[1]
         result = refresh_current(racing, self.current, self.users,

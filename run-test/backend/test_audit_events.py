@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import patch
+
 from test_support import BackendTestCase, main
 from backend.route_handlers.audit import _audit_value
 
@@ -122,6 +124,25 @@ class AuditEventTests(BackendTestCase):
         self.assertNotIn("apiKey", changes)
         self.assertNotIn("key_hash", changes)
         self.assertEqual(changes.get("role"), "student")
+
+    def test_audit_export_stops_after_first_excess_match(self):
+        def rows():
+            yield {"event_type": "other"}
+            yield {"event_type": "match"}
+            yield {"event_type": "match"}
+            self.fail("Export continued after the first excess match")
+
+        with patch.object(main.api_history, "find", return_value=rows()):
+            response = self.client.get("/audit/export?limit=1&action=match", headers=self.admin_headers)
+        self.assertEqual(response.status_code, 413)
+
+    def test_audit_export_record_budget_is_enforced_before_audit(self):
+        with patch("backend.route_handlers.audit.AUDIT_EXPORT_BYTES", 10):
+            for fmt in ("csv", "json"):
+                response = self.client.get("/audit/export?format=" + fmt, headers=self.admin_headers)
+                self.assertEqual(response.status_code, 413)
+                self.assertNotIn("Content-Disposition", response.headers)
+        self.assertFalse(self._events("audit-export"))
 
     def test_audit_exports_are_admin_only_csv_safe_and_audited(self):
         main.api_history.insert_one({

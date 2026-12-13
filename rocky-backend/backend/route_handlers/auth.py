@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from hashlib import sha256
 from datetime import datetime, timezone
 from typing import Any
 
@@ -8,6 +9,7 @@ from bson import ObjectId
 from backend.route_handlers.users import account_edit, edit_lock, insert_account, apply_account_change, write_locked_account_change
 from backend.route_handlers.audit import AuditConflict, flush_audit
 from flask import jsonify, request
+from mongita.collection import Collection as MongitaCollection
 from pymongo.errors import DuplicateKeyError
 
 from backend.course_actions import save_key
@@ -26,22 +28,11 @@ def _document_id_str(document: dict[str, Any]) -> str:
 
 
 def _find_default_user_api_key(api_keys, owner_id: str):
-    for entry in api_keys.find({"owner_id": owner_id}):
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("course_id") is not None or entry.get("c_id") is not None:
-            continue
-        key_scope = (entry.get("key_scope") or "").strip().lower()
-        if key_scope and key_scope != "user-default":
-            continue
-        if (entry.get("owner_type") or "person").strip().lower() != "person":
-            continue
-        if (entry.get("owner_id") or "").strip().lower() != owner_id:
-            continue
-        if (entry.get("key_name") or "").strip().lower() != DEFAULT_USER_API_KEY_NAME:
-            continue
-        return entry
-    return None
+    return api_keys.find_one({
+        "key_scope": "user-default", "owner_type": "person",
+        "owner_id": owner_id, "key_name": DEFAULT_USER_API_KEY_NAME,
+        "course_id": None, "c_id": None,
+    })
 
 
 def ensure_default_api_key_for_user(deps: dict[str, Any], user_record: dict[str, Any] | None):
@@ -116,7 +107,10 @@ def ensure_default_api_key_for_user(deps: dict[str, Any], user_record: dict[str,
     try:
         api_keys.insert_one(key_doc)
     except DuplicateKeyError:
-        return _find_default_user_api_key(api_keys, owner_id)
+        winner = _find_default_user_api_key(api_keys, owner_id)
+        if winner is None:
+            raise
+        return winner
     return key_doc
 
 
@@ -167,19 +161,29 @@ def get_session_user(deps: dict[str, Any]):
     is_valid_email = deps["is_valid_email"]
     _bad_request = deps["_bad_request"]
     _serialize_user = deps["_serialize_user"]
-    reconcile_course_members_for_user = deps["reconcile_course_members_for_user"]
-    courses = deps["courses"]
-
     email = normalize_str(request.args.get("email")).lower()
     if not is_valid_email(email):
         return _bad_request("A valid email query parameter is required.")
 
-    user_record = deps["users"].find_one({"email": email})
+    users = deps["users"]
+    # Session refresh is not a login. Never cache account roles or activation.
+    options = {} if isinstance(users, MongitaCollection) else {
+        "projection": {field: 1 for field in (
+            "id", "email", "first_name", "last_name", "is_active", "role",
+            "is_admin", "settings", "created_at", "preview_key_version",
+        )}
+    }
+    user_record = users.find_one({"email": email}, **options)
     if not user_record:
         return jsonify({"error": "User not found"}), 404
 
-    reconcile_course_members_for_user(courses, user_record)
-    ensure_default_api_key_for_user(deps, user_record)
+    # Local preview accounts have no Microsoft callback to provision their key.
+    if deps["settings"].enable_preview_login:
+        _, digest = generate_hidden_api_key_pair(_document_id_str(user_record))
+        version = sha256(("preview:" + digest).encode()).hexdigest()
+        if user_record.get("preview_key_version") != version:
+            ensure_default_api_key_for_user(deps, user_record)
+            users.update_one({"_id": user_record["_id"]}, {"$set": {"preview_key_version": version}})
     return jsonify(_serialize_user(user_record))
 
 
@@ -239,10 +243,14 @@ def microsoft_login(deps: dict[str, Any]):
                 users.insert_one(row)
             except DuplicateKeyError:
                 # The normalized email index serializes concurrent first logins.
-                if users.find_one({"email": email}) is None:
+                user_record = users.find_one({"email": email})
+                if user_record is None:
                     raise
-        users.update_one({"email": email}, {"$set": {"first_name": first_name, "last_name": last_name}})
-        user_record = users.find_one({"email": email})
+            else:
+                user_record = row
+        if user_record.get("first_name") != first_name or user_record.get("last_name") != last_name:
+            users.update_one({"_id": user_record["_id"]}, {"$set": {"first_name": first_name, "last_name": last_name}})
+            user_record = users.find_one({"email": email})
         if approved and not _is_user_active(approved) and _is_user_active(user_record):
             raise AuditConflict()
     reconcile_course_members_for_user(courses, user_record)

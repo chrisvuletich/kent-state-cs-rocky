@@ -170,6 +170,7 @@ class GraniteEventStream:
         self._line_iterator = line_iterator
         self._byte_counter = byte_counter
         self.model = model
+        self.inference_started = False
         self._iterated = False
         self._closed = False
 
@@ -186,7 +187,6 @@ class GraniteEventStream:
         if self._iterated:
             raise RuntimeError("A Granite event stream can only be consumed once.")
         self._iterated = True
-        started = False
         saw_delta = False
         terminal_event = None
 
@@ -199,13 +199,13 @@ class GraniteEventStream:
                 event_type = event["type"]
                 if terminal_event is not None:
                     raise GraniteStreamError("bad_response")
-                if not started:
+                if not self.inference_started:
                     if event_type in {"error", "cancelled"}:
                         terminal_event = event
                         continue
                     if event_type != "started" or event.get("model") != self.model:
                         raise GraniteStreamError("bad_response")
-                    started = True
+                    self.inference_started = True
                     continue
                 if event_type == "started":
                     raise GraniteStreamError("bad_response")

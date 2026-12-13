@@ -54,7 +54,7 @@ from response_stream_contract import (
     encode_sse_event,
 )
 
-# Try PyMongo first (default to localhost). If unavailable, fall back to Mongita.
+# MongoDB startup never falls back to a local database.
 try:
     from pymongo import MongoClient
     from pymongo.errors import PyMongoError
@@ -66,6 +66,8 @@ except Exception:  # pragma: no cover - optional dependency
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY_ROOT))
 from rocky_common.course_keys import key_is_active
+from rocky_common.indexes import IndexReadiness, api_indexes, chat_indexes
+from rocky_common.telemetry_policy import queue_declined
 from rocky_common.function_tools import ToolError, active_tools, compact, validated_calls
 from rocky_common.tool_history import is_tool_item, validate_item, validate_sequence
 from rocky_common.reasoning import (
@@ -209,6 +211,9 @@ GRANITE_MAX_CONCURRENT = _env_int(
 GRANITE_QUEUE_CAPACITY = _env_int(
     "ROCKY_GRANITE_QUEUE_CAPACITY", 12, minimum=0
 )
+GRANITE_QUEUE_MAX_PER_OWNER = _env_int(
+    "ROCKY_GRANITE_QUEUE_MAX_PER_OWNER", 2, minimum=0
+)
 GRANITE_QUEUE_MAX_BYTES = _env_int(
     "ROCKY_GRANITE_QUEUE_MAX_BYTES", 64 * 1024 * 1024, minimum=0
 )
@@ -340,6 +345,7 @@ telemetry_store = None
 rate_limit_windows_col = None
 rate_limiter = None
 MONGITA_KEY_READ_REFRESH_ENABLED = False
+api_index_readiness = IndexReadiness(api_indexes)
 
 DEVELOPMENT_BYPASS_KEY_ID = "akid_local_development_bypass"
 
@@ -410,43 +416,17 @@ def ensure_chat_service_api_key():
         )
 
 
-def create_index_safely(collection, keys, **kwargs):
-    if collection is None:
-        return
-    try:
-        collection.create_index(keys, **kwargs)
-    except Exception as exc:
-        logging.warning(
-            "Could not create chat API index. error_type=%s",
-            type(exc).__name__,
-        )
-
-
 def ensure_chat_indexes():
-    create_index_safely(
-        api_keys_col,
-        [("hash", 1)],
-        unique=True,
-        partialFilterExpression={"hash": {"$exists": True, "$gt": ""}},
-    )
-    create_index_safely(
-        conversations_col,
-        [("conversation_id", 1), ("user_id", 1)],
-        unique=True,
-    )
-    create_index_safely(
-        conversations_col,
-        [("user_id", 1), ("updated_at", -1)],
-    )
-    create_index_safely(
-        messages_col,
-        [("conversation_id", 1), ("user_id", 1), ("created_at", 1), ("_id", 1)],
-    )
-    create_index_safely(
-        responses_col,
-        [("response_id", 1), ("owner_scope", 1)],
-        unique=True,
-    )
+    collections = {
+        "api_keys": api_keys_col, "users": users_col, "courses": courses_col,
+        "conversations": conversations_col, "messages": messages_col, "responses": responses_col,
+    }
+    for name, fields, options in chat_indexes():
+        try:
+            collections[name].create_index(fields, **options)
+        except Exception:
+            if DB_BACKEND != "mongita":
+                raise RuntimeError(f"Required index unavailable on {name}: {fields}") from None
 
 
 # Database configuration
@@ -630,7 +610,8 @@ if not DATABASE_INITIALIZATION_SKIPPED_FOR_TESTS:
             telemetry_current_col,
             logger=app.logger,
         )
-        telemetry_store.ensure_indexes()
+        if not telemetry_store.ensure_indexes() and DB_BACKEND == "mongodb":
+            raise RuntimeError("Required telemetry indexes or counters unavailable.")
 
 
 def has_effective_user_prompt(payload):
@@ -851,7 +832,7 @@ def telemetry_identity_record(key_doc):
     elif owner_type != "group":
         actor.update({
             "user_id": optional_text(
-                key_doc.get("user_id") or key_doc.get("owner_id") or key_doc.get("email"),
+                key_doc.get("_account_id") or key_doc.get("user_id") or key_doc.get("owner_id") or key_doc.get("email"),
                 512,
             ),
             "email": optional_text(key_doc.get("email"), 512),
@@ -958,6 +939,16 @@ def finish_telemetry_interaction(
     }
     if isinstance(additional_fields, dict):
         terminal_record.update(additional_fields)
+    # A bridge request can spend its entire lifetime in the queue. Only
+    # attribute it to inference after admission (or a successful legacy reply).
+    started = interaction.get("bridge_requested_at")
+    queue = terminal_record.get("queue") or {}
+    if started and not queue_declined(terminal_record) and (
+        interaction.get("inference_started") or queue.get("status") in ("not_queued", "admitted")
+        or outcome == "completed"
+        or error_type == "max_output_tokens"
+    ):
+        terminal_record["inference_dispatched_at"] = started
     try:
         return telemetry_store.record_terminal(
             interaction,
@@ -1054,6 +1045,7 @@ def granite_queue_snapshot(payload):
         "queued_bytes",
         "max_active_requests",
         "max_waiting_requests",
+        "max_per_owner",
         "max_queued_bytes",
     )
     if not isinstance(queue, dict):
@@ -1071,6 +1063,7 @@ def expected_granite_queue_limits():
     return {
         "max_active_requests": GRANITE_MAX_CONCURRENT,
         "max_waiting_requests": GRANITE_QUEUE_CAPACITY,
+        "max_per_owner": GRANITE_QUEUE_MAX_PER_OWNER,
         "max_queued_bytes": GRANITE_QUEUE_MAX_BYTES,
     }
 
@@ -1358,7 +1351,11 @@ def ready():
     try:
         if api_keys_col is not None:
             api_keys_col.find_one({"_id": "__rocky_readiness__"})
-            dependencies["database"] = True
+            dependencies["database"] = (
+                APP_ENV != "production" or api_index_readiness.check(api_keys_col.database)
+            )
+            if not dependencies["database"]:
+                app.logger.warning("readiness.api_indexes_unavailable")
     except Exception:
         app.logger.warning("readiness.database_unavailable")
 
@@ -1810,10 +1807,7 @@ def rocky_api(interaction):
             for image in validated_images
         ]
         request_record["history_truncated_messages"] = omitted_history_count
-        model_input_logged = enrich_telemetry_interaction(interaction, {
-            "request": request_record,
-            "inference_dispatched_at": datetime.now(timezone.utc),
-        })
+        model_input_logged = enrich_telemetry_interaction(interaction, {"request": request_record})
         if REQUIRE_REQUEST_LOGGING and not model_input_logged:
             return terminal_telemetry_json(
                 interaction,
@@ -1846,11 +1840,9 @@ def rocky_api(interaction):
             )
 
         stream_requested = request_body.get("stream") is True
-        response = (
-            request_ai_stream(model_request, normalized=True)
-            if stream_requested
-            else request_ai(model_request, normalized=True)
-        )
+        dispatch = request_ai_stream if stream_requested else request_ai
+        interaction["bridge_requested_at"] = datetime.now(timezone.utc)
+        response = dispatch(model_request, normalized=True, owner_tag=queue_owner_tag(key_doc))
         model_metrics = (
             response.get("_telemetry")
             if isinstance(response, dict)
@@ -2217,14 +2209,16 @@ def list_conversations():
     user_id = chat_user_context["user_id"]
 
     try:
-        conversations = list(conversations_col.find({"user_id": user_id}))
+        if DB_BACKEND == "mongita":
+            conversations = sorted(conversations_col.find({"user_id": user_id}),
+                                   key=lambda item: item.get("updated_at", ""), reverse=True)
+        else:
+            conversations = list(conversations_col.find(
+                {"user_id": user_id}, sort=[("updated_at", -1)],
+                projection={"conversation_id": 1, "title": 1, "created_at": 1, "updated_at": 1},
+            ))
     except Exception as error:
         return conversation_storage_error(error)
-
-    conversations.sort(
-        key=lambda item: item.get("updated_at", ""),
-        reverse=True
-    )
 
     return jsonify({
         "conversations": [
@@ -2518,9 +2512,10 @@ def hash_api_key(key):
     return hash_api_key_value(key)
 
 
-def key_doc_is_active(key_doc):
+def authorized_key_doc(key_doc):
+    """Validate current policy and return the request-local owner identity."""
     if not isinstance(key_doc, dict):
-        return False
+        return None
     # Optional collections in the shared policy helper must not make account
     # or course checks optional when authenticating an API request.
     course_key = "course_id" in key_doc
@@ -2531,7 +2526,15 @@ def key_doc_is_active(key_doc):
     users = current_policy_collection("users", users_col) if needs_user else None
     if (course_key and courses is None) or (needs_user and users is None):
         raise RuntimeError("Key policy storage is unavailable.")
-    return key_is_active(key_doc, courses, users)
+    accounts = None
+    if course_key and needs_user:
+        # Keep authorization tied to the original enrollment. Use the registered
+        # account for queue fairness even before an email handout is linked.
+        owner = normalize_identity(key_doc.get("owner_id"))
+        account = users.find_one({"id": owner}) or users.find_one({"email": owner})
+        accounts = {owner: account}
+        key_doc = dict(key_doc, _account_id=normalize_identity((account or {}).get("id")))
+    return key_doc if key_is_active(key_doc, courses, users, accounts=accounts) else None
 
 
 def current_policy_collection(name, collection):
@@ -2645,10 +2648,7 @@ def is_trusted_web_request(key_doc):
 def find_valid_key_doc(collection, query):
     if collection is None:
         raise RuntimeError("Key storage is unavailable.")
-    key_doc = collection.find_one(query)
-    if key_doc_is_active(key_doc):
-        return key_doc
-    return None
+    return authorized_key_doc(collection.find_one(query))
 
 
 def current_api_keys_collection():
@@ -2706,6 +2706,23 @@ def get_owner_id(key_doc):
         or key_doc.get("_id")
         or "unknown-user"
     )
+
+
+def queue_owner_tag(key_doc):
+    """Fairness follows the authenticated owner, not a key slot or conversation."""
+    owner_id = normalize_identity(key_doc.get("owner_id"))
+    if is_trusted_web_request(key_doc):
+        scope = ["person", get_forwarded_user_context()["user_id"]]
+    elif normalize_identity(key_doc.get("owner_type")) == "group":
+        scope = ["group", key_doc.get("course_id"), owner_id]
+    elif owner_id:
+        scope = ["person", key_doc.get("_account_id") or owner_id]
+    else:
+        scope = ["key", key_doc.get("key_id")]
+    # The bridge only needs equality. Never send a student ID, email or API key.
+    return hmac.new(
+        GRANITE_AUTH_TOKEN.encode(), b"queue:" + json.dumps(scope).encode(), "sha256"
+    ).hexdigest()
 
 
 def response_owner_scope(key_doc):
@@ -3588,19 +3605,25 @@ def completed_tool_calls(reply, tools, parallel, stop_reason):
     return validated_calls(raw, tools, parallel)
 
 
-def request_ai(request_body, *, normalized=False):
+def generation_headers(owner_tag):
+    headers = {}
+    if GRANITE_AUTH_TOKEN:
+        headers["X-Rocky-Granite-Token"] = GRANITE_AUTH_TOKEN
+    if owner_tag:
+        headers["X-Rocky-Queue-Owner"] = owner_tag
+    return headers
+
+
+def request_ai(request_body, *, normalized=False, owner_tag=None):
     payload = request_body if normalized else _build_granite_payload(request_body)
     if payload is None:
         return model_failure("bad_request")
 
     try:
-        headers = {}
-        if GRANITE_AUTH_TOKEN:
-            headers["X-Rocky-Granite-Token"] = GRANITE_AUTH_TOKEN
         resp = requests.post(
             GRANITE_URL,
             json=payload,
-            headers=headers,
+            headers=generation_headers(owner_tag),
             timeout=GRANITE_TIMEOUT_SECONDS,
         )
     except requests.Timeout:
@@ -3663,19 +3686,16 @@ def request_ai(request_body, *, normalized=False):
     return result
 
 
-def request_ai_stream(request_body, *, normalized=False):
+def request_ai_stream(request_body, *, normalized=False, owner_tag=None):
     payload = request_body if normalized else _build_granite_payload(request_body)
     if payload is None:
         return model_failure("bad_request")
 
-    headers = {}
-    if GRANITE_AUTH_TOKEN:
-        headers["X-Rocky-Granite-Token"] = GRANITE_AUTH_TOKEN
     try:
         return open_granite_stream(
             GRANITE_URL,
             payload,
-            headers,
+            generation_headers(owner_tag),
             GRANITE_TIMEOUT_SECONDS,
             INFERENCE_MODEL,
         )
@@ -3839,6 +3859,10 @@ class PublicResponseStream:
         if self._terminal_recorded:
             return
         self._mark_web_message_failed()
+        # A disconnect or truncated stream can lose the final queue report.
+        # A validated provider start or text delta still proves admission.
+        if self.output_parts or getattr(self.granite_stream, "inference_started", False) is True:
+            self.interaction["inference_started"] = True
         response_payload = api_error(
             message,
             error_type="server_error",

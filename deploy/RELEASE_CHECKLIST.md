@@ -130,7 +130,7 @@ model:
 
 ```sh
 export ROCKY_BASE_URL=https://rocky.cs.kent.edu
-export ROCKY_EXPECTED_MODEL=gemma4:latest
+export ROCKY_EXPECTED_MODEL=qwen4-35b-a3b
 printf 'Rocky deployment test API key: '
 IFS= read -r -s ROCKY_API_KEY
 printf '\n'
@@ -144,12 +144,16 @@ Every inference request, including the embedded one-pixel image, is retained in
 institutional audit telemetry. Run this once per deployment rather than as a
 frequent health poll.
 
-After the queue timeout ladder is deployed, use the same key to run the
-six-client acceptance burst once. Ensure at least six Responses requests remain
-in the key's current rate-limit window:
+Verify the API and bridge are on the same release and agree on the queue
+owner limit. Use six different test owners for the six-client acceptance
+burst: the existing test key plus five more with one request available each.
 
 ```sh
 export ROCKY_LIVE_DB_NAME=rocky_db
+printf 'Five additional deployment-test keys, space-separated: '
+IFS= read -r -s ROCKY_QUEUE_EXTRA_KEYS
+printf '\n'
+export ROCKY_QUEUE_EXTRA_KEYS
 printf 'Production MongoDB URI: '
 IFS= read -r -s ROCKY_LIVE_MONGODB_URI
 printf '\n'
@@ -157,11 +161,18 @@ export ROCKY_LIVE_MONGODB_URI ROCKY_LIVE_DB_NAME
 python run-test/integration/deployment_smoke.py \
   --timeout 390 \
   --include-queue-burst
+unset ROCKY_QUEUE_EXTRA_KEYS
 ```
 
 Require `PASS` for both queue-burst results. The first result now correlates all
-six request IDs with permanent telemetry and requires at least five requests to
-have actually queued. Queue status and wait time remain visible in Analytics.
+six request IDs with permanent telemetry and requires six distinct owners
+and at least five queued requests. With the default cap of two and an idle
+queue, optionally verify owner rejection and recovery with four more requests
+on the primary test key (see [smoke instructions](../run-test/README.md)):
+
+```sh
+python run-test/integration/deployment_smoke.py --timeout 390 --include-owner-limit
+```
 
 Run the opt-in live telemetry check once from the deployed revision with a
 dedicated test key and production database access. It verifies that an exact

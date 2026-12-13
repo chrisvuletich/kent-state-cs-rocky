@@ -44,13 +44,13 @@ class TransportTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.enterContext(patch.dict(os.environ, {"OLLAMA_MODEL": "fixture"}))
         self.enterContext(patch.multiple(main, ENABLE_STREAMING=True, QUEUE_HEARTBEAT_SECONDS=0.02,
-                                         GRANITE_AUTH_TOKEN="fixture"))
+                                         APP_ENV="production", GRANITE_AUTH_TOKEN="fixture"))
         self.enterContext(patch.multiple(ollama_client, OLLAMA_TIMEOUT_SECONDS=0.5,
                                          OLLAMA_BASE_URL=f"http://127.0.0.1:{server.server_port}"))
 
     def post(self, mode, stream=True):
         return main.app.test_client().post("/generate", buffered=not stream,
-            headers={"X-Rocky-Granite-Token": "fixture"},
+            headers={"X-Rocky-Granite-Token": "fixture", "X-Rocky-Queue-Owner": "a" * 64},
             json={"stream": stream, "input": [{"role": "user", "content": [
                 {"type": "input_text", "text": mode}]}]})
 

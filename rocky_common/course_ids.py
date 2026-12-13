@@ -1,4 +1,5 @@
 """Reserve IDs before insertion. Gaps are safe; recycling an ID is not."""
+from mongita.collection import Collection as MongitaCollection
 from mongita.errors import DuplicateKeyError as LocalDuplicate
 from pymongo.errors import DuplicateKeyError
 
@@ -10,7 +11,7 @@ def course_high_water(db):
     for name, field in (("courses", "id"), ("api_keys", "course_id"),
                         ("api_history", "course_id"), ("telemetry_interactions", "course.course_id")):
         collection = db[name]
-        if type(collection).__module__.startswith("mongita"):
+        if isinstance(collection, MongitaCollection):
             rows = collection.find({})
         else:
             rows = collection.find({field: {"$type": ["int", "long"]}}, {field: 1}).sort(field, -1).limit(1)

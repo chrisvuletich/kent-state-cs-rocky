@@ -41,6 +41,11 @@ and account suspension still apply. This avoids stale copied key flags after
 simultaneous course changes. Keep the repository-root `rocky_common` package
 with this service. Changes govern new requests, not generation already admitted.
 
+Production `/ready` checks MongoDB connectivity and the API's required
+indexes, including the shared course and account policy indexes. It does
+not require a website installation. Successful index checks are reused for
+up to 30 seconds per worker. This does not cache authorization decisions.
+
 `ROCKY_PUBLIC_MODEL` defines the one model identifier students may
 request and defaults to `OLLAMA_MODEL`.
 Set `ROCKY_MODEL` to the identifier returned by an authenticated `GET /v1/models` request.
@@ -72,6 +77,17 @@ exchange for stateless calls. If `supports_streaming_function_calls` is true,
 either turn can stream. Dispatch functions only from the final
 `response.completed` output. For the mapping, wire contract and measured Granite fixtures, see
 [`FUNCTION_CALLING_AND_REASONING_CONTRACT.md`](FUNCTION_CALLING_AND_REASONING_CONTRACT.md).
+
+## Classroom queue
+
+By default a person can have two generations active or waiting across their
+website chats and personal API keys. A key issued to an email address shares
+the registered account's allowance even while roster linking is pending.
+Each course group shares its own allowance.
+Buffered and streaming calls use the same FIFO. Excess submissions receive
+HTTP 503 (`model_busy`) with `Retry-After`; wait before retrying. This is
+separate from per-key requests per minute (HTTP 429). No new public header
+or request parameter is needed.
 
 ## Website turns and continuation history
 
@@ -168,6 +184,15 @@ Valid prompt, instruction, and response text is recorded verbatim. Malformed
 JSON bodies are represented by their byte length and digest because the service
 cannot reliably distinguish content from accidentally included credentials in
 an unparseable body.
+
+Sending a request to the bridge does not prove it reached inference. Rocky
+records the bridge dispatch time in `inference_dispatched_at` on finalization
+when admission is confirmed or a legacy result confirms generation. A stream
+that disconnects after a validated start still counts, even without a final
+event. Queue declines and disconnects before a confirmed start remain in
+API traffic and error counts but not inference metrics.
+The optional telemetry refresh and website backend use the same unresolved
+threshold (375 seconds by default); keep their timeout settings in sync.
 
 Production defaults to `ROCKY_REQUIRE_REQUEST_LOGGING=true`. If the initial
 audit insert or any required pre-inference request, identity, or model-input

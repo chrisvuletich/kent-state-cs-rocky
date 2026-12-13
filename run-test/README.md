@@ -280,15 +280,32 @@ python run-test/integration/deployment_smoke.py \
   --include-queue-burst
 ```
 
-The burst requires six available Responses requests in the key's current
-rate-limit window. It starts them together, requires six distinct request IDs
+The burst uses `ROCKY_API_KEY` and five space-separated additional test keys
+in `ROCKY_QUEUE_EXTRA_KEYS`. Use six separate test owners with one request
+available each. It starts them together, requires six distinct request IDs
 and successful responses, validates every rate-limit header set, then queries
-the permanent records by those IDs and requires at least five to have actually
-queued. Queue-burst mode therefore also requires `ROCKY_LIVE_MONGODB_URI` and
-`ROCKY_LIVE_DB_NAME`. Unset the secrets after all smoke checks:
+the permanent records by those IDs. It requires six distinct people or
+course/group pairs and at least five requests that actually queued.
+Both queue checks require `ROCKY_LIVE_MONGODB_URI` and `ROCKY_LIVE_DB_NAME`.
+
+For the default two-request owner cap, optionally run this on an idle
+single-worker deployment. Reserve four requests on one deployment-test key
+(`ROCKY_API_KEY`); no extra keys are required for this check alone:
 
 ```sh
-unset ROCKY_API_KEY ROCKY_LIVE_API_KEY ROCKY_LIVE_MONGODB_URI ROCKY_LIVE_DB_NAME
+python run-test/integration/deployment_smoke.py --timeout 390 --include-owner-limit
+```
+
+Three simultaneous submissions must yield two completions and one 503
+with `Retry-After` and a matching `queue_owner_full` telemetry record.
+The fourth request verifies recovery after both completions. If the calls
+did not overlap, three successes do not prove the cap. Check timing and
+queue configuration before retrying. All submissions are audited.
+
+Unset the secrets after all smoke checks:
+
+```sh
+unset ROCKY_API_KEY ROCKY_QUEUE_EXTRA_KEYS ROCKY_LIVE_API_KEY ROCKY_LIVE_MONGODB_URI ROCKY_LIVE_DB_NAME
 ```
 
 Use a dedicated instructor or deployment-test key and avoid running the command

@@ -1,5 +1,6 @@
 """Explicit release gate: spawn a disposable local mongod, never accept a URI."""
 import io
+import importlib.util
 import logging
 import os
 import socket
@@ -17,15 +18,16 @@ from types import SimpleNamespace
 
 from flask import Flask
 from backend.route_handlers.auth import microsoft_login
+from backend.telemetry_analytics import request_detail, user_usage_summary
 from uuid import uuid4
 
 from bson.int64 import Int64
 from pymongo import MongoClient, monitoring
 from rocky_common.course_keys import key_is_active
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import AutoReconnect, DuplicateKeyError
 
 import manage
-from backend.course_actions import (KeyConflict, reconcile_course_members_for_user,
+from backend.course_actions import (KeyConflict, add_course_members, reconcile_course_members_for_user,
                                     regenerate_course_api_key, save_course_changes)
 from rocky_common.course_ids import reserve_course_id
 from backend.route_handlers.audit import audit_backlog
@@ -38,9 +40,13 @@ from rocky_tools.database_counts import collect_database_counts
 class Commands(monitoring.CommandListener):
     def __init__(self):
         self.names = set()
+        self.reads = []
 
     def started(self, event):
         self.names.add(event.command_name)
+        if event.command_name == "find":
+            self.reads.append({k: v for k, v in event.command.items()
+                               if k in ("find", "filter", "projection", "sort", "limit")})
 
     def succeeded(self, event):
         pass
@@ -75,6 +81,143 @@ class MongoTests(unittest.TestCase):
     def setUp(self):
         self.db = self.client["rocky_test_" + uuid4().hex]
         ensure_indexes(collections_from_db(self.db))
+        self.commands.reads.clear()
+
+    def load_backend(self):
+        path = Path(__file__).resolve().parents[3] / "rocky-backend" / "main.py"
+        spec = importlib.util.spec_from_file_location("website_test", path)
+        backend = importlib.util.module_from_spec(spec)
+        settings = SimpleNamespace(app_env="production", enable_preview_login=False, enable_microsoft_oauth=True,
+                                   telemetry_unresolved_after_seconds=375)
+        with patch("backend.config.get_settings", return_value=settings), \
+                patch("backend.storage.build_collections", return_value=collections_from_db(self.db)):
+            spec.loader.exec_module(backend)
+        return backend
+
+    def assert_indexed_reads(self, max_examined):
+        self.assertTrue(self.commands.reads)
+        for query in list(self.commands.reads):
+            plan = self.db.command("explain", query, verbosity="executionStats")
+            self.assertNotIn("COLLSCAN", str(plan["queryPlanner"]["winningPlan"]), query)
+            self.assertLessEqual(plan["executionStats"]["totalDocsExamined"], max_examined, query)
+
+    @patch.dict(os.environ, {"ROCKY_INTERNAL_PROXY_SECRET": "", "ROCKY_APP_ENV": "testing"})
+    def test_analytics_open_counts_and_bounded_export_reads(self):
+        client = self.load_backend().app.test_client()
+        self.db.users.insert_one(dict(id="admin", email="admin@kent.edu", role="admin", is_active=True))
+        headers = {"X-Rocky-User-Email": "admin@kent.edu", "X-Rocky-User-Is-Admin": "true"}
+        now = datetime.now(timezone.utc)
+        self.db.telemetry_interactions.insert_many([
+            dict(_id=str(i), state="terminal", received_at=now - timedelta(seconds=60 + i),
+                 actor={"user_id": str(i)}, request={"input_text": f"prompt {i}", "body": "unused"},
+                 response={"body": "older reply"}) for i in range(30)
+        ])
+        self.db.telemetry_interactions.insert_many([
+            dict(state="received", received_at=now - timedelta(seconds=age)) for age in (280, 480)
+        ])
+        snapshot = client.get("/analytics/current", headers=headers)
+        self.assertEqual(snapshot.status_code, 200)
+        self.assertEqual(snapshot.json["registered_users"], 1)
+        self.assertEqual(snapshot.json["active_requests"], 1)
+        self.assertEqual(snapshot.json["unresolved_interactions"], 1)
+        self.assert_indexed_reads(2)
+
+        def export(extra=""):
+            self.commands.reads.clear()
+            result = client.get("/analytics/export?limit=1" + extra, headers=headers)
+            return result, [q for q in self.commands.reads if q["find"] == "telemetry_interactions"]
+
+        rejected, reads = export()
+        self.assertEqual(rejected.status_code, 413)
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(reads[0]["limit"], 2)
+        self.assertIn("received_at", reads[0]["filter"])
+        self.assertEqual([k for k in reads[0]["projection"] if k.startswith(("request.", "response."))],
+                         ["request.model"])
+        accepted, reads = export("&user_id=15")
+        self.assertEqual(accepted.status_code, 200)
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(reads[1]["filter"], {"_id": {"$in": ["15"]}})
+        record, = accepted.json["records"]
+        self.assertEqual((record["prompt"], record["response"]), ("prompt 15", "older reply"))
+        empty, reads = export("&flagged=true")
+        self.assertEqual(empty.json["count"], 0)
+        self.assertEqual(reads[0]["filter"]["review.flagged"], True)
+        self.assertEqual(reads[0]["limit"], 2)
+        plan = self.db.command("explain", reads[0], verbosity="executionStats")
+        self.assertEqual(plan["executionStats"]["totalDocsExamined"], 0)
+        self.commands.reads.clear()
+        recent = client.get("/analytics/requests?limit=1", headers=headers).json
+        self.assertEqual(recent["matched"], 32)
+        self.assertEqual([r["request_id"] for r in recent["requests"]], ["0"])
+        latest = self.commands.reads[-1]
+        self.assertEqual(latest["limit"], 1)
+        self.assertEqual(latest["sort"], {"received_at": -1})
+        self.assert_indexed_reads(1)
+        for outcome in ("active", "unresolved"):
+            page = client.get(f"/analytics/requests?outcome={outcome}", headers=headers).json
+            self.assertEqual(page["matched"], 1)
+            self.assertEqual(page["requests"][0]["outcome"], outcome)
+
+    @patch.dict(os.environ, {"ROCKY_INTERNAL_PROXY_SECRET": "", "ROCKY_APP_ENV": "testing"})
+    def test_audit_export_limits_history_and_batches_only_referenced_people(self):
+        client = self.load_backend().app.test_client()
+        self.db.users.insert_many([dict(id=str(i), email=f"person{i}@kent.edu", first_name=f"Person{i}",
+                                        role="admin" if i == 0 else "student") for i in range(250)])
+        headers = {"X-Rocky-User-Email": "person0@kent.edu", "X-Rocky-User-Is-Admin": "true"}
+        self.db.api_history.insert_many([
+            dict(u_id=str(i), created="2026-08-02T14:25:00Z", c_id="CS.1",
+                 event_type="course-created" if i == 17 else "user-created") for i in range(250)
+        ])
+        self.commands.reads.clear()
+        response = client.get("/audit/export?format=json&date_from=2026-08-02&date_to=2026-08-02"
+                              "&action=COURSE&course=CS.1&role=student&limit=1", headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([r["user_name"] for r in response.json["records"]], ["Person17"])
+        history = next(q for q in self.commands.reads if q["find"] == "api_history")
+        self.assertEqual(history["filter"]["event_type"], {"$in": ["course-created"]})
+        self.assertIn("created", history["filter"])
+        self.assert_indexed_reads(1)
+
+    def test_session_and_visible_courses_use_bounded_indexed_reads(self):
+        backend = self.load_backend()
+        client = backend.app.test_client()
+        db = self.db
+        db.users.insert_many([dict(id=str(i), email=f"user{i}@kent.edu", first_name=f"Person{i}",
+                                   is_active=i != 2) for i in range(400)])
+        db.courses.insert_many([dict(id=i, members=[dict(id=str(i))]) for i in range(1, 400)])
+        db.courses.update_one({"id": 2}, {"$set": {"ta_ids": ["1"]}})
+        db.courses.update_one({"id": 3}, {"$set": {"instructor_id": "1"}})
+        db.courses.update_one({"id": 4}, {"$set": {"instructor_id": "1", "deleted_at": "now"}})
+        db.api_keys.insert_many([dict(course_id=i, owner_type="person", owner_id=str(i),
+                                      slot_index=1, hash=f"synthetic-{i}") for i in range(1, 400)])
+        headers = {"X-Rocky-User-Email": "user1@kent.edu"}
+        with patch.dict(os.environ, {"ROCKY_INTERNAL_PROXY_SECRET": "", "ROCKY_APP_ENV": "testing"}):
+            self.commands.reads.clear()
+            session = client.get("/auth/session-user?email=User1@kent.edu")
+            self.assertEqual(session.json["id"], "1")
+            self.assertEqual([q["find"] for q in self.commands.reads], ["users"])
+            self.assert_indexed_reads(1)
+            self.commands.reads.clear()
+            response = client.get("/courses", headers=headers)
+            self.assertEqual(response.status_code, 200)
+            courses = {c["id"]: c for c in response.json}
+            self.assertEqual(set(courses), {1, 2, 3})
+            self.assertEqual(courses[2]["members"][0]["name"], "Person2")
+            self.assertFalse(courses[2]["has_api_key"])
+            self.assertTrue(courses[3]["has_api_key"])
+            self.assertNotIn("synthetic-", response.get_data(as_text=True))
+            self.assertEqual([q["find"] for q in self.commands.reads], ["users", "courses", "api_keys", "users"])
+            self.assert_indexed_reads(4)
+            self.commands.reads.clear()
+            self.assertEqual(client.get("/courses/50", headers=headers).status_code, 404)
+            self.assertEqual([q["find"] for q in self.commands.reads], ["users", "courses"])
+            self.assert_indexed_reads(1)
+            with patch.object(backend.courses, "find", side_effect=AutoReconnect("private diagnostic")) as failure:
+                response = client.get("/courses", headers=headers)
+                self.assertEqual(response.status_code, 503)
+                self.assertNotIn("private diagnostic", response.get_data(as_text=True))
+                failure.assert_called_once()
 
     def load_chat_api(self):
         backend_tests = Path(__file__).resolve().parents[2] / "backend"
@@ -85,11 +228,86 @@ class MongoTests(unittest.TestCase):
         api.telemetry_store = api.TelemetryStore(db.telemetry_interactions, db.telemetry_current)
         self.assertTrue(api.telemetry_store.ensure_indexes())
         api.rate_limiter = api.FixedWindowRateLimiter(db.rate_limit_windows)
+        api.DB_BACKEND = "mongodb"
+        api.api_keys_col = db.api_keys
+        api.courses_col = db.courses
+        api.users_col = db.users
         api.responses_col = db.responses
         api.messages_col = db.messages
         api.conversations_col = db.conversations
         api.ensure_chat_indexes()
         return api
+
+    def test_repeat_login_and_usage_avoid_unrelated_records(self):
+        db = self.db
+        backend = self.load_backend()
+        client = backend.app.test_client()
+        db.courses.insert_many([dict(id=i, members=[dict(email=f"user{i}@kent.edu")]) for i in range(1, 301)])
+        db.api_keys.insert_many([dict(owner_id=str(i), owner_type="person", key_scope="user-default",
+                                      key_name="default") for i in range(300)])
+        db.telemetry_interactions.insert_many([dict(_id=f"req{i}", actor={"email": f"user{i}@kent.edu"})
+                                               for i in range(300)])
+        payload = dict(email="user1@kent.edu", firstName="Test", lastName="Student")
+        with patch.dict(os.environ, {"ROCKY_INTERNAL_PROXY_SECRET": "", "ROCKY_APP_ENV": "testing",
+                                     "ROCKY_HIDDEN_API_KEY_SECRET": "synthetic-test-only"}):
+            self.assertEqual(client.post("/auth/microsoft/login", json=payload).status_code, 200)
+            self.commands.reads.clear()
+            self.commands.names.clear()
+            response = client.post("/auth/microsoft/login", json=payload)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.commands.names, {"find"})
+            self.assertEqual([q["find"] for q in self.commands.reads], ["users", "api_keys", "courses", "api_keys"])
+            self.assertEqual(self.commands.reads[-1]["filter"]["key_scope"], "user-default")
+            self.assert_indexed_reads(1)
+        self.commands.reads.clear()
+        user_usage_summary(db.telemetry_interactions, [response.json["user"]["id"], payload["email"]])
+        self.assertEqual(request_detail(db.telemetry_interactions, "req1")["request_id"], "req1")
+        self.assertIsNone(request_detail(db.telemetry_interactions, "missing"))
+        self.assertEqual(len(self.commands.reads), 3)
+        self.assert_indexed_reads(1)
+
+    def test_batch_roster_keeps_individual_limits_and_pending_names(self):
+        self.db.users.insert_many([dict(id=str(i), email=f"user{i}@kent.edu", first_name=f"Name{i}")
+                                   for i in range(500)])
+        incoming = [dict(id="12", key_limit=0), dict(email="USER30@kent.edu", key_limit=2),
+                    dict(email="pending@kent.edu", key_limit=1)]
+        course = add_course_members({}, self.db.users, incoming, True, creating=True)
+        self.assertEqual([(row["name"], row["key_limit"]) for row in course["members"]],
+                         [("Name12", 0), ("Name30", 2), (None, 1)])
+        self.assertEqual(len(self.commands.reads), 1)
+        self.assert_indexed_reads(2)
+
+    def test_production_probes_detect_index_drift_and_recover(self):
+        backend = self.load_backend()
+        api = self.load_chat_api()
+        db = self.db
+        api.ensure_rate_limit_ttl_index(db.rate_limit_windows)
+        api.APP_ENV = "production"
+        with patch.object(api, "fetch_granite_readiness", return_value=(503, None)), \
+                patch("rocky_common.indexes.monotonic", return_value=0) as clock:
+            def api_database_ready():
+                return api.app.test_client().get("/ready").json["dependencies"]["database"]
+
+            client = backend.app.test_client()
+            self.assertTrue(api_database_ready())
+            self.assertEqual(client.get("/health").status_code, 200)
+            self.commands.names.clear()
+            self.assertTrue(api_database_ready())
+            self.assertEqual(client.get("/health").status_code, 200)
+            self.assertEqual(self.commands.names, {"find"})
+            db.courses.drop_index("members.id_1")
+            clock.return_value = 31
+            self.assertEqual(client.get("/health").status_code, 503)
+            self.assertTrue(api_database_ready())  # API-only installation does not need roster search.
+            ensure_indexes(collections_from_db(db))
+            self.assertEqual(client.get("/health").status_code, 200)
+            db.responses.drop_indexes()
+            clock.return_value = 62
+            self.assertFalse(api_database_ready())
+            api.ensure_chat_indexes()
+            self.assertTrue(api_database_ready())
+            with patch.object(backend.users, "find_one", side_effect=AutoReconnect("outage")):
+                self.assertEqual(client.get("/health").status_code, 503)
 
     def test_conversation_claim_has_one_winner_across_workers(self):
         api = self.load_chat_api()
@@ -134,6 +352,16 @@ class MongoTests(unittest.TestCase):
         plan = find(*query.call_args.args, **query.call_args.kwargs).explain()
         self.assertLessEqual(plan["executionStats"]["totalDocsExamined"], 25)
         self.assertNotIn("'stage': 'SORT'", str(plan["queryPlanner"]["winningPlan"]))
+
+    def test_recent_history_skips_a_long_failed_tail(self):
+        api = self.load_chat_api()
+        documents = [dict(_id=n, created_at="same", conversation_id="c", user_id="u",
+                          status="sent" if n < 40 else "failed") for n in range(500)]
+        del documents[39]["status"]
+        self.db.messages.insert_many(documents)
+        self.commands.reads.clear()
+        self.assertEqual([row["_id"] for row in api.load_recent_messages("c", "u")], list(range(20, 40)))
+        self.assert_indexed_reads(21)
 
     def test_website_history_fetches_only_images_that_survive_trimming(self):
         api = self.load_chat_api()
@@ -211,7 +439,9 @@ class MongoTests(unittest.TestCase):
 
     def test_read_only_commands_and_index_drift(self):
         db = self.db
-        self.assertEqual(len(list(missing_indexes(db))), 7)
+        missing = list(missing_indexes(db))
+        self.assertEqual(len(missing), 7)
+        self.assertNotIn(("telemetry_interactions", [("state", 1), ("received_at", 1)]), missing)
         for name, fields, options in required_indexes():
             db[name].create_index(fields, **options)
         db.users.insert_one({"email": "synthetic@example.invalid", "id": "one"})
@@ -359,6 +589,42 @@ class MongoTests(unittest.TestCase):
         self.assertEqual(ids[0], ids[1])
         self.assertEqual(users.count_documents({}), 1)
         self.assertEqual(db.api_keys.count_documents({"owner_id": ids[0]}), 1)
+
+    @patch.dict(os.environ, {"ROCKY_INTERNAL_PROXY_SECRET": "", "ROCKY_APP_ENV": "testing",
+                             "ROCKY_HIDDEN_API_KEY_SECRET": "synthetic-test-only"})
+    def test_classroom_logins_link_independent_members_from_same_snapshot(self):
+        from backend import course_actions
+
+        app = self.load_backend().app
+        emails = [f"student{i}@kent.edu" for i in range(8)]
+        self.db.courses.insert_one(dict(id=1, members=[
+            dict(email=email, enrollment_id=str(i), key_limit=1) for i, email in enumerate(emails)
+        ]))
+        self.db.api_keys.insert_many([dict(course_id=1, owner_type="person", owner_id=email, slot_index=1)
+                                      for email in emails])
+        barrier = Barrier(len(emails), timeout=10)
+        save = course_actions._save_identity
+
+        def simultaneous(*args):
+            barrier.wait()
+            return save(*args)
+
+        def login(email):
+            client = app.test_client()
+            result = client.post("/auth/microsoft/login", json=dict(email=email, firstName="Test", lastName="Student"))
+            self.assertEqual(result.status_code, 200)
+            return result.json["user"]["id"]
+
+        with patch.object(course_actions, "_save_identity", simultaneous), ThreadPoolExecutor(8) as pool:
+            ids = list(pool.map(login, emails))
+        course = self.db.courses.find_one({"id": 1})
+        self.assertCountEqual(course["student_ids"], ids)
+        self.assertEqual([m["id"] for m in course["members"]], ids)
+        self.assertEqual([m["enrollment_id"] for m in course["members"]], list(map(str, range(8))))
+        self.assertCountEqual([k["owner_id"] for k in self.db.api_keys.find({"course_id": 1})], ids)
+        for email in emails:
+            result = app.test_client().get("/courses", headers={"X-Rocky-User-Email": email})
+            self.assertEqual([c["id"] for c in result.json], [1])
 
     def test_login_links_only_matching_rosters_and_their_handouts(self):
         db = self.db

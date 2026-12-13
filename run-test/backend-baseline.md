@@ -68,18 +68,61 @@ It does not test production access control, network configuration or backups.
 Missing tools fail the gate. CI runs this suite in a MongoDB container and
 the loopback transport tests in the Granite job. Neither requires live credentials.
 
-The baseline files mix regression tests with **known-defect characterizations**.
-Only assertions marked BUG expect an existing defect. Replace those assertions
-as each phase lands; retain failure injection and concurrency coverage.
-Before final release search these files for remaining BUG markers.
-
-| Phase | Remaining cases to convert |
-| --- | --- |
-| 9 | Registered users, stale threshold, queue rejection, query fallback and export reads |
-
 Existing queue tests cover FIFO, count/byte limits, timeouts and cancellation.
-Add fairness tests when the per-owner policy is introduced. Use real query plans
-and classroom load measurements for tuning; these fixtures are not benchmarks.
+Use real query plans and classroom load measurements for tuning; these
+fixtures are not benchmarks.
+
+## Phase 9: Analytics and exports
+
+- Verify registered accounts without a projection refresh, and open requests
+  on either side of the shared unresolved cutoff. Test custom timeouts and
+  invalid overrides. Neither check requires a live model.
+- Count queue failures in API outcomes but exclude them from inference
+  dispatches and generation latency. An admitted timeout or an interrupted
+  stream after a confirmed start still counts. Check unresolved requests
+  in usage, summaries, lists, details and exports, not only the snapshot.
+- Check oversized exports, case-insensitive filters, the content budget and
+  audit-write failures. The MongoDB suite checks the open-request query plan,
+  a metadata-only limit-plus-one read, selected-ID content lookup, limited
+  recent results with exact totals and batched audit enrichment.
+
+## Phase 8: MongoDB reads and readiness
+
+- Deploy `rocky_common/indexes.py` with both services. Run the candidate
+  `manage.py check-data` before and after upgrade. Startup adds indexes on
+  `whitelist_users.id`, `telemetry_interactions.actor.email`, and
+  `messages(conversation_id, user_id, status, created_at, _id)`. Also expect
+  two audit history indexes (time and event type/time) and four partial
+  pending-delivery indexes on courses, users, whitelist and keys. Allow time
+  for index creation; never drop the chronological transcript index. No
+  account backfill or environment change is required.
+- Verify backend `/health` and API `/ready` in production. They probe MongoDB
+  on every check and reuse successful index inspections for up to 30 seconds
+  per worker. Missing or incompatible required indexes fail the relevant
+  probe. Use `check-data` to inspect the full installation without the cache.
+- The disposable MongoDB suite uses execution plans for sessions, repeat
+  login, course listing, roster imports, telemetry and recent messages.
+  Check for unbounded reads and blocking sorts, not exact index names.
+  The course gate expects one account read plus a candidate course query,
+  key batch and account batch. Full history display and export still return
+  all owned messages; only generation uses the bounded context query.
+- The synchronized login test starts eight students from the same roster
+  snapshot. All eight should see their course immediately and retain their
+  issued handouts. Persistent conflicts require a retry, not silent success.
+
+## Phase 7: classroom queue fairness
+
+- Deploy the API and bridge together with identical
+  `ROCKY_GRANITE_QUEUE_MAX_PER_OWNER` values (default 2; 0 disables the cap).
+  Drain old workers first. Production generation requires the new private owner
+  header; verify `queue.max_per_owner` and `queue_configuration_matches` on
+  the API's `/ready`. No database migration or Ollama changes are needed.
+- Check concurrent requests from the same owner and FIFO across owners.
+  The local tests cover both transports, cancellation, expiry, promotion,
+  global bounds and safe rejection telemetry. Repeat the opt-in six-client
+  deployment check with six different test owners, not six keys for one user.
+  With the default cap, optionally run `--include-owner-limit` to verify an
+  owner-specific rejection followed by successful recovery.
 
 ## Phase 6: provider completion, deadlines and cancellation
 
@@ -153,7 +196,7 @@ and classroom load measurements for tuning; these fixtures are not benchmarks.
   admin-only and requires exactly `{"confirm":"DELETE ALL KEYS"}`. Bulk operations
   commit one item at a time; on interruption inspect current state before retrying.
 - Logins link pending email owners to registered IDs without rotating credentials.
-  A concurrent edit can defer linking until the next refresh. Investigate conflicting
+  A concurrent edit can defer linking until the next sign-in. Investigate conflicting
   identifiers instead of merging accounts. Course IDs are reserved before insertion;
   gaps are expected. Explicit IDs must exceed the high-water mark. Preserve the
   counters collection in backups and restores.

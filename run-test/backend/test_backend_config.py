@@ -25,6 +25,21 @@ class BackendConfigurationTests(unittest.TestCase):
         self.assertTrue(settings.enable_db_inspector)
         self.assertTrue(settings.enable_preview_login)
 
+    def test_telemetry_cutoff_covers_the_full_generation_budget(self):
+        def cutoff(values):
+            return self.settings_for(values).telemetry_unresolved_after_seconds
+
+        name = "ROCKY_TELEMETRY_UNRESOLVED_AFTER_SECONDS"
+        self.assertEqual(cutoff({}), 375)
+        self.assertEqual(cutoff({"ROCKY_GRANITE_TIMEOUT_SECONDS": "450.5"}), 511)
+        self.assertEqual(cutoff({"ROCKY_GRANITE_QUEUE_WAIT_SECONDS": "300"}), 525)
+        self.assertEqual(cutoff({name: "600"}), 600)
+        for values in ({name: "315"}, {name: "bad"}, {"ROCKY_GRANITE_TIMEOUT_SECONDS": "nan"},
+                       {"ROCKY_OLLAMA_TIMEOUT_SECONDS": "0"}, {"ROCKY_GRANITE_QUEUE_WAIT_SECONDS": "-1"},
+                       {"ROCKY_GRANITE_QUEUE_WAIT_SECONDS": "1e308", "ROCKY_OLLAMA_TIMEOUT_SECONDS": "1e308"}):
+            with self.subTest(values=values), self.assertRaises(RuntimeError):
+                cutoff(values)
+
     def test_production_defaults_to_mongodb_and_microsoft_authentication(self):
         settings = self.settings_for(
             {

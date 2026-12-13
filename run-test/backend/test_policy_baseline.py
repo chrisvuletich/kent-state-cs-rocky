@@ -1,14 +1,11 @@
-"""Policy regressions and remaining Phase 9 characterizations.
-
-Assert the exact failure so unrelated exceptions cannot masquerade as known bugs.
-"""
+"""Backend policy and analytics regressions."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import Barrier
 from unittest.mock import Mock, patch
 
 from backend import telemetry_analytics as analytics
-from backend.course_actions import reconcile_course_members_for_user
+from backend.course_actions import RosterBusy, reconcile_course_members_for_user
 from backend.route_handlers import courses
 from rocky_common.course_keys import key_is_active
 from test_support import BackendTestCase, main
@@ -146,8 +143,10 @@ class PolicyBaseline(BackendTestCase):
         query = {"key_id": issued.json["key_id"]}
         user = dict(id="new", email=email, is_active=True)
         main.users.insert_one(user)
-        with patch("backend.course_actions.save_course_changes", return_value=False):
-            reconcile_course_members_for_user(main.courses, user)
+        with patch("backend.course_actions.save_course_changes", return_value=False) as save:
+            with self.assertRaises(RosterBusy):
+                reconcile_course_members_for_user(main.courses, user)
+            self.assertEqual(save.call_count, 3)
         self.assertEqual(main.api_keys.find_one(query)["owner_id"], email)
         reconcile_course_members_for_user(main.courses, user)
         self.assertEqual(main.api_keys.find_one(query)["owner_id"], user["id"])
@@ -303,36 +302,43 @@ class PolicyBaseline(BackendTestCase):
         main.telemetry_current.delete_many({})
         response = self.client.get("/analytics/current", headers=self.admin_headers)
         self.assertGreater(main.users.count_documents({}), 0)
-        self.assertEqual(response.json["registered_users"], 0)  # BUG P9
+        self.assertEqual(response.json["registered_users"], main.users.count_documents({}))
 
     def test_wait_plus_generation(self):
         now = datetime.now(timezone.utc)
         main.telemetry_interactions.delete_many({})
-        main.telemetry_interactions.insert_one({"state": "received", "received_at": now - timedelta(seconds=245)})
-        counts = analytics.open_interaction_counts(main.telemetry_interactions, now)
-        self.assertEqual(counts["unresolved_interactions"], 1)  # BUG P9
+        main.telemetry_interactions.insert_many([
+            {"state": "received", "received_at": now - timedelta(seconds=age)}
+            for age in (245, 375, 376)
+        ])
+        counts = analytics.open_interaction_counts(main.telemetry_interactions, now, 375)
+        self.assertEqual(counts, {"active_requests": 2, "unresolved_interactions": 1})
 
-    def test_queue_rejection_counted_as_inference(self):
+    def test_queue_rejection_is_not_inference(self):
         metrics = analytics.metric_accumulator()
         analytics.add_row(metrics, {"operation": "responses.create", "outcome": "failed",
             "inference_dispatched_at": datetime.now(timezone.utc), "queue": {"status": "queue_full"}})
-        self.assertEqual(metrics["inference_dispatches"], 1)  # BUG P9
+        self.assertEqual(metrics["inference_dispatches"], 0)
 
-    def test_usage_query_failure_retries_unbounded(self):
+    def test_usage_query_failure_never_retries_unbounded(self):
         collection = Mock()
         collection.find.side_effect = [RuntimeError("query failed"), []]
-        analytics.user_usage_summary(collection, ["user"])
-        collection.find.assert_called_with({})  # BUG P9: only allow Mongita fallback
+        with self.assertRaisesRegex(RuntimeError, "query failed"):
+            analytics.user_usage_summary(collection, ["user"])
+        collection.find.assert_called_once()
+        self.assertIn("$or", collection.find.call_args.args[0])
 
-    def test_export_reads_all_before_limit(self):
+    def test_export_stops_on_first_extra_match(self):
         reads = []
+        received = datetime.now(timezone.utc) - timedelta(minutes=1)
 
         def rows(query):
             for number in range(5):
                 reads.append(number)
-                yield {"received_at": datetime.now(timezone.utc), "_id": str(number)}
+                yield {"received_at": received, "_id": str(number)}
 
-        with patch.object(main.telemetry_interactions, "find", side_effect=rows):
+        with patch.object(main.telemetry_interactions, "find", side_effect=rows), \
+                patch.object(main.content_handlers, "_export_records", side_effect=AssertionError):
             response = self.client.get("/analytics/export?limit=1", headers=self.admin_headers)
         self.assertEqual(response.status_code, 413)
-        self.assertEqual(len(reads), 5)  # BUG P9: stop at limit + 1
+        self.assertEqual(len(reads), 2)

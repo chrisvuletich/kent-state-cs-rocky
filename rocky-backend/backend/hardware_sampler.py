@@ -10,6 +10,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from mongita.collection import Collection as MongitaCollection
 from pymongo.errors import DuplicateKeyError
 
 
@@ -203,7 +204,9 @@ class HardwareSampler:
                 self.fetch(), self.settings.hardware_retention_days
             )
             self.collection.insert_one(document)
-            self._prune_expired(document["received_at"])
+            # MongoDB already expires these samples via the required TTL index.
+            if isinstance(self.collection, MongitaCollection):
+                self._prune_expired(document["received_at"])
             return True
         except DuplicateKeyError:
             return True

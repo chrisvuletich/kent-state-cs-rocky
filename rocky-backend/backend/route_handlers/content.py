@@ -3,11 +3,14 @@ from __future__ import annotations
 import csv
 import io
 import json
+from contextlib import closing
+from itertools import islice
 from datetime import datetime, timezone
 from html import escape as html_escape
 from typing import Any
 
 from flask import Response, jsonify, render_template, request
+from mongita.collection import Collection as MongitaCollection
 
 from backend.telemetry_analytics import (
     AnalyticsQueryError,
@@ -17,8 +20,10 @@ from backend.telemetry_analytics import (
     MAX_REQUEST_ROWS,
     OPERATIONS,
     OUTCOMES,
+    analytics_query,
     bounded_int,
     breakdown,
+    classified_row,
     current_snapshot,
     documents_in_range,
     filter_requests,
@@ -114,8 +119,32 @@ def _require_analytics_admin(deps: dict[str, Any]):
     return None
 
 
-def _analytics_rows(deps: dict[str, Any]):
-    return _analytics_rows_with_projection(deps, ANALYTICS_ROW_PROJECTION)
+def _analytics_rows(deps: dict[str, Any], *, export_limit=None, recent_limit=None):
+    window, start, end = window_range(request.args.get("window"))
+    filters = _analytics_filter_values()
+    collection = deps["telemetry_interactions"]
+    threshold = deps["settings"].telemetry_unresolved_after_seconds
+    query, exact = analytics_query(start, end, filters, threshold)
+    mongo = not isinstance(collection, MongitaCollection)
+    stop = export_limit + 1 if export_limit is not None else recent_limit
+    db_limit = stop if stop and exact and mongo else 0
+    with closing(documents_in_range(
+        collection, query, ANALYTICS_ROW_PROJECTION, limit=db_limit, newest=bool(recent_limit),
+    )) as candidates:
+        matches = filter_requests((classified_row(row, end, threshold) for row in candidates), **filters)
+        if recent_limit and mongo:
+            rows = list(islice(matches, recent_limit))
+            matched = len(rows)
+            if matched == recent_limit:
+                # Keep the public total without loading every matching document.
+                matched = max(matched, collection.count_documents(query)) if exact else (
+                    matched + sum(1 for _ in matches)
+                )
+            return recent_requests(rows, window, start, end, recent_limit, matched=matched)
+        rows = list(islice(matches, stop if export_limit else None))
+        if recent_limit:
+            return recent_requests(rows, window, start, end, recent_limit)
+    return rows, window, start, end
 
 
 def _bounded_filter(name: str, maximum: int = 256) -> str | None:
@@ -132,9 +161,9 @@ def _analytics_filter_values() -> dict[str, Any]:
             "operation must be models.list, responses.create, or unknown."
         )
     requested_outcome = (_bounded_filter("outcome", 32) or "").lower() or None
-    if requested_outcome not in (*OUTCOMES, "active", None):
+    if requested_outcome not in (*OUTCOMES, "active", "unresolved", None):
         raise AnalyticsQueryError(
-            "outcome must be active, completed, rejected, failed, or timed_out."
+            "outcome must be active, unresolved, completed, rejected, failed, or timed_out."
         )
     review_status = (_bounded_filter("review_status", 32) or "").lower() or None
     if review_status not in (*REVIEW_STATUSES, None):
@@ -153,20 +182,6 @@ def _analytics_filter_values() -> dict[str, Any]:
         "flagged": _optional_bool(request.args.get("flagged")),
         "review_status": review_status,
     }
-
-
-def _analytics_rows_with_projection(
-    deps: dict[str, Any], projection: dict[str, int] | None
-):
-    window, start, end = window_range(request.args.get("window"))
-    rows = documents_in_range(
-        deps["telemetry_interactions"],
-        start,
-        end,
-        projection,
-    )
-    rows = filter_requests(rows, **_analytics_filter_values())
-    return rows, window, start, end
 
 
 def _analytics_error(error: AnalyticsQueryError):
@@ -198,10 +213,14 @@ def get_analytics_current(deps: dict[str, Any]):
     if unauthorized:
         return unauthorized
     try:
-        document = deps["telemetry_current"].find_one({"_id": "rocky:model-runtime"})
+        document = deps["telemetry_current"].find_one({"_id": "rocky:model-runtime"}) or {}
+        # Registered accounts, including inactive accounts, not pending approvals.
+        users = deps["users"]
+        options = {} if isinstance(users, MongitaCollection) else {"hint": "_id_"}
+        document["registered_users"] = users.count_documents({}, **options)
         generated_at = datetime.now(timezone.utc)
         open_counts = open_interaction_counts(
-            deps["telemetry_interactions"], generated_at
+            deps["telemetry_interactions"], generated_at, deps["settings"].telemetry_unresolved_after_seconds
         )
         return jsonify(current_snapshot(document, generated_at, open_counts))
     except Exception as error:
@@ -218,6 +237,7 @@ def get_my_usage(deps: dict[str, Any]):
         return jsonify(user_usage_summary(
             deps["telemetry_interactions"],
             [identifier for identifier in (user_id, email) if identifier],
+            threshold=deps["settings"].telemetry_unresolved_after_seconds,
         ))
     except Exception as error:
         return _analytics_failure(deps, error)
@@ -305,14 +325,7 @@ def get_analytics_requests(deps: dict[str, Any]):
         return unauthorized
     try:
         limit = bounded_int(request.args.get("limit"), 50, MAX_REQUEST_ROWS)
-        rows, window, start, end = _analytics_rows(deps)
-        return jsonify(recent_requests(
-            rows,
-            window,
-            start,
-            end,
-            limit,
-        ))
+        return jsonify(_analytics_rows(deps, recent_limit=limit))
     except AnalyticsQueryError as error:
         return _analytics_error(error)
     except Exception as error:
@@ -326,7 +339,8 @@ def get_analytics_request(deps: dict[str, Any], request_id: str):
     if not request_id or len(request_id) > 256:
         return jsonify({"error": "Invalid request ID."}), 400
     try:
-        detail = request_detail(deps["telemetry_interactions"], request_id)
+        detail = request_detail(deps["telemetry_interactions"], request_id,
+                                threshold=deps["settings"].telemetry_unresolved_after_seconds)
     except Exception as error:
         return _analytics_failure(deps, error)
     if detail is None:
@@ -335,6 +349,7 @@ def get_analytics_request(deps: dict[str, Any], request_id: str):
 
 
 MAX_EXPORT_ROWS = 10_000
+MAX_EXPORT_BYTES = 32 * 1024 * 1024
 EXPORT_FORMATS = {"json", "csv"}
 EXPORT_COLUMNS = (
     "request_id",
@@ -374,7 +389,7 @@ def _csv_safe(value: Any) -> str:
     return f"'{rendered}" if rendered.startswith(("=", "+", "-", "@")) else rendered
 
 
-def _export_row(row: dict[str, Any]) -> dict[str, Any]:
+def _export_row(row: dict[str, Any], content: dict[str, Any]) -> dict[str, Any]:
     actor = row.get("actor") if isinstance(row.get("actor"), dict) else {}
     course = row.get("course") if isinstance(row.get("course"), dict) else {}
     credential = row.get("credential") if isinstance(row.get("credential"), dict) else {}
@@ -382,8 +397,9 @@ def _export_row(row: dict[str, Any]) -> dict[str, Any]:
     usage = row.get("usage") if isinstance(row.get("usage"), dict) else {}
     performance = row.get("performance") if isinstance(row.get("performance"), dict) else {}
     request_record = row.get("request") if isinstance(row.get("request"), dict) else {}
-    response_record = row.get("response") if isinstance(row.get("response"), dict) else {}
-    prompt = request_record.get("input_text", request_record.get("body"))
+    prompt_record = content.get("request") if isinstance(content.get("request"), dict) else {}
+    response_record = content.get("response") if isinstance(content.get("response"), dict) else {}
+    prompt = prompt_record.get("input_text", prompt_record.get("body"))
     response_content = response_record.get("output_text", response_record.get("body"))
     return {
         "request_id": row.get("request_id") or row.get("_id"),
@@ -413,6 +429,48 @@ def _export_row(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _export_text(field, fallback):
+    # Keep explicit nulls; only older records missing the text field need the body.
+    return {"$cond": [{"$eq": [{"$type": field}, "missing"]}, fallback, field]}
+
+
+def _export_records(collection, rows):
+    """Fetch content for accepted IDs only, without image arrays or model history."""
+    by_id = {row["_id"]: row for row in rows}
+    if not by_id:
+        return []
+    query = {"_id": {"$in": list(by_id)}}
+    options = {} if isinstance(collection, MongitaCollection) else {
+        "projection": {
+            "state": 1, "terminal_at": 1, "review.version": 1,
+            "request.input_text": _export_text("$request.input_text", "$request.body"),
+            "response.output_text": _export_text("$response.output_text", "$response.body"),
+        },
+    }
+    records = []
+    size = 0
+    for content in collection.find(query, **options):
+        row = by_id.pop(content["_id"])
+        # Don't mix a terminal response or updated review with earlier metadata.
+        if (row.get("state") != content.get("state")
+                or row.get("terminal_at") != content.get("terminal_at")
+                or (row.get("review") or {}).get("version") != (content.get("review") or {}).get("version")):
+            raise RuntimeError("Telemetry changed during export.")
+        record = _export_row(row, content)
+        size += len(json.dumps(record, ensure_ascii=False, default=str).encode("utf-8"))
+        if size > MAX_EXPORT_BYTES:
+            raise ExportTooLarge()
+        records.append(record)
+    if by_id:
+        raise RuntimeError("Telemetry changed during export.")
+    records.sort(key=received_at, reverse=True)
+    return records
+
+
+class ExportTooLarge(Exception):
+    pass
+
+
 def get_analytics_export(deps: dict[str, Any]):
     unauthorized = _require_analytics_admin(deps)
     if unauthorized:
@@ -422,24 +480,18 @@ def get_analytics_export(deps: dict[str, Any]):
         return jsonify({"error": "format must be json or csv."}), 400
     try:
         limit = bounded_int(request.args.get("limit"), MAX_EXPORT_ROWS, MAX_EXPORT_ROWS)
-        rows, window, start, end = _analytics_rows_with_projection(deps, None)
+        rows, window, start, end = _analytics_rows(deps, export_limit=limit)
+        if len(rows) > limit:
+            return jsonify({"error": (
+                f"This export exceeds the {limit:,}-row limit. Choose a shorter range or add filters."
+            )}), 413
+        exported_rows = _export_records(deps["telemetry_interactions"], rows)
+    except ExportTooLarge:
+        return jsonify({"error": "Export content is too large. Choose a shorter range or add filters."}), 413
     except AnalyticsQueryError as error:
         return _analytics_error(error)
     except Exception as error:
         return _analytics_failure(deps, error)
-    if len(rows) > limit:
-        return jsonify({
-            "error": (
-                f"This export contains {len(rows):,} rows, which exceeds the {limit:,}-row limit. "
-                "Choose a shorter range or add filters."
-            )
-        }), 413
-
-    rows.sort(
-        key=lambda row: received_at(row) or datetime.min.replace(tzinfo=timezone.utc),
-        reverse=True,
-    )
-    exported_rows = [_export_row(row) for row in rows]
     try:
         deps["record_audit_event"](
             deps,
@@ -450,6 +502,7 @@ def get_analytics_export(deps: dict[str, Any]):
         )
     except Exception as error:
         deps["logger"].error("analytics.export_audit_failed error_type=%s", type(error).__name__)
+        return jsonify({"error": "Export audit unavailable. Try again shortly."}), 503
 
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     filename = f"rocky-analytics-{stamp}.{export_format}"
@@ -493,9 +546,7 @@ def patch_analytics_request_review(deps: dict[str, Any], request_id: str):
     reviewer_id = deps["_resolve_requester_user_id"](email)
     interactions = deps["telemetry_interactions"]
     try:
-        row = interactions.find_one({"request_id": request_id})
-        if row is None:
-            row = interactions.find_one({"_id": request_id})
+        row = interactions.find_one({"_id": request_id})
     except Exception as error:
         return _analytics_failure(deps, error)
     if row is None:
@@ -582,7 +633,8 @@ def patch_analytics_request_review(deps: dict[str, Any], request_id: str):
         )
 
     try:
-        detail = request_detail(interactions, request_id)
+        detail = request_detail(interactions, request_id,
+                                threshold=deps["settings"].telemetry_unresolved_after_seconds)
     except Exception as error:
         return _analytics_failure(deps, error)
     if detail is None:

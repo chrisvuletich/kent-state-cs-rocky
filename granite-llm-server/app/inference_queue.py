@@ -4,6 +4,7 @@ import math
 import time
 from collections import deque
 from dataclasses import dataclass
+from itertools import chain
 from threading import Condition
 from typing import Callable
 
@@ -12,6 +13,7 @@ WAITING = "waiting"
 ADMITTED = "admitted"
 QUEUE_FULL = "queue_full"
 QUEUE_MEMORY_FULL = "queue_memory_full"
+QUEUE_OWNER_FULL = "queue_owner_full"
 TIMED_OUT = "timed_out"
 CANCELLED = "cancelled"
 
@@ -46,6 +48,7 @@ class InferenceQueueSnapshot:
     max_active_requests: int
     max_waiting_requests: int
     max_queued_bytes: int
+    max_per_owner: int
 
 
 @dataclass(frozen=True)
@@ -66,6 +69,7 @@ class QueueTicket:
         self,
         owner: InferenceQueue,
         *,
+        owner_tag: str,
         request_bytes: int,
         created_ns: int,
         deadline_ns: int,
@@ -76,6 +80,7 @@ class QueueTicket:
         terminal_ns: int | None = None,
     ):
         self._owner = owner
+        self._owner_tag = owner_tag
         self._request_bytes = request_bytes
         self._created_ns = created_ns
         self._deadline_ns = deadline_ns
@@ -118,6 +123,7 @@ class InferenceQueue:
         max_waiting_requests: int,
         max_queued_bytes: int,
         wait_timeout_seconds: float | int,
+        max_per_owner: int = 0,
         clock_ns: Callable[[], int] = time.monotonic_ns,
     ):
         self._max_active_requests = _positive_integer(
@@ -129,6 +135,7 @@ class InferenceQueue:
         self._max_queued_bytes = _non_negative_integer(
             "max_queued_bytes", max_queued_bytes
         )
+        self._max_per_owner = _non_negative_integer("max_per_owner", max_per_owner)
         wait_seconds = _non_negative_seconds(
             "wait_timeout_seconds", wait_timeout_seconds
         )
@@ -139,12 +146,14 @@ class InferenceQueue:
         self._clock_ns = clock_ns
         self._condition = Condition()
         self._waiting: deque[QueueTicket] = deque()
-        self._active_requests = 0
+        self._active: set[QueueTicket] = set()
         self._queued_bytes = 0
 
-    def request_slot(self, request_bytes: int) -> QueueTicket:
+    def request_slot(self, request_bytes: int, *, owner_tag: str = "local") -> QueueTicket:
         """Admit immediately, enqueue, or return a rejected queue ticket."""
         request_bytes = _non_negative_integer("request_bytes", request_bytes)
+        if not isinstance(owner_tag, str) or not owner_tag:
+            raise ValueError("owner_tag must be a non-empty string.")
 
         with self._condition:
             now_ns = self._now_ns()
@@ -152,100 +161,55 @@ class InferenceQueue:
             depth_on_arrival = len(self._waiting)
             queued_bytes_on_arrival = self._queued_bytes
 
-            if (
-                not self._waiting
-                and self._active_requests < self._max_active_requests
-            ):
-                self._active_requests += 1
-                return self._new_ticket(
-                    request_bytes=request_bytes,
-                    now_ns=now_ns,
-                    status=ADMITTED,
-                    initial_position=0,
-                    depth_on_arrival=depth_on_arrival,
-                    queued_bytes_on_arrival=queued_bytes_on_arrival,
-                    terminal_ns=now_ns,
-                )
+            # Count the actual bounded tickets under the admission lock. No
+            # separate per-owner counters to leak on timeout or disconnect.
+            position = None
+            if self._max_per_owner and sum(
+                t._owner_tag == owner_tag for t in chain(self._active, self._waiting)
+            ) >= self._max_per_owner:
+                status = QUEUE_OWNER_FULL
+            elif not self._waiting and len(self._active) < self._max_active_requests:
+                status, position = ADMITTED, 0
+            elif depth_on_arrival >= self._max_waiting_requests:
+                status = QUEUE_FULL
+            elif self._queued_bytes + request_bytes > self._max_queued_bytes:
+                status = QUEUE_MEMORY_FULL
+            elif self._wait_timeout_ns == 0:
+                status = TIMED_OUT
+            else:
+                status, position = WAITING, depth_on_arrival + 1
 
-            if depth_on_arrival >= self._max_waiting_requests:
-                return self._new_ticket(
-                    request_bytes=request_bytes,
-                    now_ns=now_ns,
-                    status=QUEUE_FULL,
-                    initial_position=None,
-                    depth_on_arrival=depth_on_arrival,
-                    queued_bytes_on_arrival=queued_bytes_on_arrival,
-                    terminal_ns=now_ns,
-                )
-
-            if self._queued_bytes + request_bytes > self._max_queued_bytes:
-                return self._new_ticket(
-                    request_bytes=request_bytes,
-                    now_ns=now_ns,
-                    status=QUEUE_MEMORY_FULL,
-                    initial_position=None,
-                    depth_on_arrival=depth_on_arrival,
-                    queued_bytes_on_arrival=queued_bytes_on_arrival,
-                    terminal_ns=now_ns,
-                )
-
-            if self._wait_timeout_ns == 0:
-                return self._new_ticket(
-                    request_bytes=request_bytes,
-                    now_ns=now_ns,
-                    status=TIMED_OUT,
-                    initial_position=None,
-                    depth_on_arrival=depth_on_arrival,
-                    queued_bytes_on_arrival=queued_bytes_on_arrival,
-                    terminal_ns=now_ns,
-                )
-
-            ticket = self._new_ticket(
+            ticket = QueueTicket(
+                self,
+                owner_tag=owner_tag,
                 request_bytes=request_bytes,
-                now_ns=now_ns,
-                status=WAITING,
-                initial_position=depth_on_arrival + 1,
+                created_ns=now_ns,
+                deadline_ns=now_ns + self._wait_timeout_ns,
+                terminal_ns=None if status == WAITING else now_ns,
+                status=status,
+                initial_position=position,
                 depth_on_arrival=depth_on_arrival,
                 queued_bytes_on_arrival=queued_bytes_on_arrival,
             )
-            self._waiting.append(ticket)
-            self._queued_bytes += request_bytes
+            if status == ADMITTED:
+                self._active.add(ticket)
+            elif status == WAITING:
+                self._waiting.append(ticket)
+                self._queued_bytes += request_bytes
             return ticket
 
     def snapshot(self) -> InferenceQueueSnapshot:
         with self._condition:
             self._advance_locked(self._now_ns())
             return InferenceQueueSnapshot(
-                active_requests=self._active_requests,
+                active_requests=len(self._active),
                 waiting_requests=len(self._waiting),
                 queued_bytes=self._queued_bytes,
                 max_active_requests=self._max_active_requests,
                 max_waiting_requests=self._max_waiting_requests,
                 max_queued_bytes=self._max_queued_bytes,
+                max_per_owner=self._max_per_owner,
             )
-
-    def _new_ticket(
-        self,
-        *,
-        request_bytes: int,
-        now_ns: int,
-        status: str,
-        initial_position: int | None,
-        depth_on_arrival: int,
-        queued_bytes_on_arrival: int,
-        terminal_ns: int | None = None,
-    ) -> QueueTicket:
-        return QueueTicket(
-            self,
-            request_bytes=request_bytes,
-            created_ns=now_ns,
-            deadline_ns=now_ns + self._wait_timeout_ns,
-            status=status,
-            initial_position=initial_position,
-            depth_on_arrival=depth_on_arrival,
-            queued_bytes_on_arrival=queued_bytes_on_arrival,
-            terminal_ns=terminal_ns,
-        )
 
     def _now_ns(self) -> int:
         now_ns = self._clock_ns()
@@ -305,10 +269,10 @@ class InferenceQueue:
             self._require_owned_ticket(ticket)
             if ticket._status != ADMITTED or ticket._released:
                 return False
-            if self._active_requests < 1:
+            if ticket not in self._active:
                 raise RuntimeError("Inference queue active-request count is inconsistent.")
             ticket._released = True
-            self._active_requests -= 1
+            self._active.remove(ticket)
             self._advance_locked(self._now_ns())
             self._condition.notify_all()
             return True
@@ -339,14 +303,14 @@ class InferenceQueue:
 
         while (
             self._waiting
-            and self._active_requests < self._max_active_requests
+            and len(self._active) < self._max_active_requests
         ):
             ticket = self._waiting[0]
             self._waiting.popleft()
             self._queued_bytes -= ticket._request_bytes
             ticket._status = ADMITTED
             ticket._terminal_ns = now_ns
-            self._active_requests += 1
+            self._active.add(ticket)
             self._condition.notify_all()
 
     def _remove_waiting_locked(

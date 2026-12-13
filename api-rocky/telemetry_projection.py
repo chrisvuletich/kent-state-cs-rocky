@@ -2,12 +2,17 @@
 
 import logging
 import os
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
+from mongita.collection import Collection as MongitaCollection
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from rocky_common.telemetry_policy import unresolved_after_seconds as configured_threshold
 from telemetry import CURRENT_DOCUMENT_ID, count, utc
 
 
-DEFAULT_UNRESOLVED_AFTER_SECONDS = 240
 logger = logging.getLogger("rocky.telemetry_projection")
 
 
@@ -19,7 +24,9 @@ def counter(document, field):
 
 
 def refresh_current(interactions, current, users, as_of=None,
-                    unresolved_after_seconds=DEFAULT_UNRESOLVED_AFTER_SECONDS):
+                    unresolved_after_seconds=None):
+    if unresolved_after_seconds is None:
+        unresolved_after_seconds = configured_threshold()
     if unresolved_after_seconds <= 0:
         raise ValueError("Unresolved threshold must be positive.")
     projection_time = utc(as_of or datetime.now(timezone.utc))
@@ -45,7 +52,10 @@ def refresh_current(interactions, current, users, as_of=None,
         raise ValueError("Telemetry terminal totals exceed received total.")
     active = received - terminal
     unresolved = 0
-    for row in interactions.find({"state": "received"}):
+    options = {} if isinstance(interactions, MongitaCollection) else {
+        "projection": {"received_at": 1, "_id": 0},
+    }
+    for row in interactions.find({"state": "received"}, **options):
         received_at = row.get("received_at")
         if not isinstance(received_at, datetime):
             raise ValueError("Active telemetry is missing its received time.")
@@ -94,10 +104,7 @@ def main():
             raise RuntimeError("The telemetry projection requires MongoDB.")
         mongodb_uri = os.getenv("ROCKY_MONGODB_URI", "").strip()
         database_name = os.getenv("ROCKY_DB_NAME", "").strip()
-        unresolved_seconds = int(os.getenv(
-            "ROCKY_TELEMETRY_UNRESOLVED_AFTER_SECONDS",
-            DEFAULT_UNRESOLVED_AFTER_SECONDS,
-        ))
+        unresolved_seconds = configured_threshold()
         if not mongodb_uri or not database_name or unresolved_seconds <= 0:
             raise RuntimeError("Invalid telemetry projection configuration.")
         client = MongoClient(

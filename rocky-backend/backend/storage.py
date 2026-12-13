@@ -4,8 +4,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mongita import MongitaClientDisk, MongitaClientMemory
+from mongita.collection import Collection as MongitaCollection
 from pymongo import MongoClient
-from pymongo.collection import Collection
+from rocky_common.indexes import backend_indexes
 
 from .config import Settings
 
@@ -45,81 +46,16 @@ def collections_from_db(db) -> Collections:
     )
 
 
-def _create_index(collection, keys, **kwargs) -> None:
-    try:
-        collection.create_index(keys, **kwargs)
-    except Exception:
-        if isinstance(collection, Collection) and kwargs.get("unique"):
-            raise RuntimeError(f"Required unique index unavailable on {collection.name}") from None
-        # Index support varies between MongoDB and the local Mongita fallback.
-        pass
-
-
-def backend_indexes():
-    """Shared definitions for startup and non-mutating index inspection."""
-    # Current-policy authorization performs these point lookups on each request.
-    yield "maintenance_locks", [("expires_at", 1)], dict(name="abandoned_account_edits", expireAfterSeconds=0)
-    yield "api_history", [("course_id", 1)], {}
-    for field in ("members.id", "members.email", "instructor_id", "instructor_email", "ta_ids", "ta_emails"):
-        yield "courses", [(field, 1)], {}
-    yield "api_keys", [("owner_id", 1)], {}
-    yield "courses", [("id", 1)], dict(name="unique_course_id", unique=True)
-    yield "users", [("id", 1)], dict(name="unique_user_id", unique=True)
-    for name in ("users", "whitelist_users"):
-        yield name, [("email", 1)], dict(name="unique_email", unique=True)
-    yield "telemetry_interactions", [("received_at", -1)], dict(
-        name="telemetry_received_at",
-    )
-    yield "telemetry_interactions", [("operation", 1), ("received_at", -1)], dict(
-        name="telemetry_operation_received_at",
-    )
-    yield "telemetry_interactions", [("actor.user_id", 1), ("received_at", -1)], dict(
-        name="telemetry_actor_received_at",
-    )
-    yield "telemetry_interactions", [("course.course_id", 1), ("received_at", -1)], dict(
-        name="telemetry_course_received_at",
-    )
-    yield "telemetry_interactions", [("outcome", 1), ("received_at", -1)], dict(
-        name="telemetry_outcome_received_at",
-    )
-    yield "telemetry_interactions", [("review.status", 1), ("received_at", -1)], dict(
-        name="telemetry_review_status_received_at",
-    )
-    yield "telemetry_interactions", [("review.flagged", 1), ("received_at", -1)], dict(
-        name="telemetry_review_received_at",
-    )
-    yield "telemetry_hardware", [("sampled_at", -1)], dict(
-        name="telemetry_hardware_sampled_at",
-    )
-    yield "telemetry_hardware", [("expires_at", 1)], dict(
-        name="telemetry_hardware_expiry",
-        expireAfterSeconds=0,
-    )
-    yield "api_keys", [("course_id", 1), ("owner_type", 1), ("owner_id", 1), ("slot_index", 1)], dict(
-        unique=True,
-        partialFilterExpression={"course_id": {"$exists": True}},
-    )
-    yield "api_keys", [("c_id", 1), ("owner_type", 1), ("owner_id", 1), ("slot_index", 1)], dict(
-        unique=True,
-        partialFilterExpression={"c_id": {"$exists": True}},
-    )
-    yield "api_keys", [("hash", 1)], dict(
-        unique=True,
-        partialFilterExpression={"hash": {"$exists": True, "$gt": ""}},
-    )
-    yield "api_keys", [("key_id", 1)], dict(
-        unique=True,
-        partialFilterExpression={"key_id": {"$exists": True, "$gt": ""}},
-    )
-    yield "api_keys", [("key_scope", 1), ("owner_type", 1), ("owner_id", 1), ("key_name", 1)], dict(
-        unique=True,
-        partialFilterExpression={"key_scope": "user-default"},
-    )
-
-
 def ensure_indexes(collections: Collections) -> None:
     for name, keys, options in backend_indexes():
-        _create_index(getattr(collections, name), keys, **options)
+        collection = getattr(collections, name)
+        try:
+            collection.create_index(keys, **options)
+        except Exception:
+            if isinstance(collection, MongitaCollection):
+                continue  # Local Mongita does not support all MongoDB index options.
+            kind = "unique " if options.get("unique") else ""
+            raise RuntimeError(f"Required {kind}index unavailable on {name}: {keys}") from None
 
 
 def inspection_client(settings: Settings):
@@ -135,7 +71,7 @@ def build_collections(settings: Settings) -> Collections:
     if settings.db_backend == "mongodb" or settings.app_env == "production":
         if not settings.mongodb_uri:
             raise RuntimeError("ROCKY_MONGODB_URI is required for the MongoDB backend")
-        client = MongoClient(settings.mongodb_uri)
+        client = MongoClient(settings.mongodb_uri, serverSelectionTimeoutMS=5000)
         db = client[settings.db_name]
         collections = collections_from_db(db)
         ensure_indexes(collections)

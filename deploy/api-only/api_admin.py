@@ -17,6 +17,7 @@ from backend.api_key_generator import generate_api_key_id, generate_api_key_pair
 from backend.validation import validate_course_payload
 from rocky_common.course_keys import key_is_active, owner_revision
 from rocky_common.course_ids import reserve_course_id
+from rocky_common.indexes import policy_indexes
 
 
 def init_db(admin_password, app_uri):
@@ -51,10 +52,8 @@ def init_db(admin_password, app_uri):
                     raise
             else:
                 raise SystemExit("Refusing to use MongoDB without access control.")
-        db.api_keys.create_index(
-            [("course_id", 1), ("owner_type", 1), ("owner_id", 1), ("slot_index", 1)],
-            unique=True, partialFilterExpression={"course_id": {"$exists": True}})
-        db.courses.create_index("id", name="course_policy_id")
+        for name, fields, options in policy_indexes():
+            db[name].create_index(fields, **options)
         print("Authenticated MongoDB application user and course-key index ready.")
 
 

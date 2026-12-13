@@ -1,3 +1,4 @@
+import re
 import secrets
 from pathlib import Path
 from contextlib import closing
@@ -35,6 +36,7 @@ from app.inference_queue import (
     CANCELLED,
     QUEUE_FULL,
     QUEUE_MEMORY_FULL,
+    QUEUE_OWNER_FULL,
     TIMED_OUT,
     WAITING,
     InferenceQueue,
@@ -106,6 +108,7 @@ QUEUE_HEARTBEAT_SECONDS = env_float(
 )
 INFERENCE_QUEUE = InferenceQueue(
     max_active_requests=MAX_CONCURRENT_INFERENCES,
+    max_per_owner=env_int("ROCKY_GRANITE_QUEUE_MAX_PER_OWNER", 2, minimum=0),
     max_waiting_requests=QUEUE_CAPACITY,
     max_queued_bytes=QUEUE_MAX_BYTES,
     wait_timeout_seconds=QUEUE_WAIT_SECONDS,
@@ -208,6 +211,7 @@ def queue_snapshot_telemetry():
         "queued_bytes": snapshot.queued_bytes,
         "max_active_requests": snapshot.max_active_requests,
         "max_waiting_requests": snapshot.max_waiting_requests,
+        "max_per_owner": snapshot.max_per_owner,
         "max_queued_bytes": snapshot.max_queued_bytes,
     }
 
@@ -224,6 +228,7 @@ def queue_busy_response(status, ticket):
     reason = {
         QUEUE_FULL: "queue_full",
         QUEUE_MEMORY_FULL: "queue_memory_full",
+        QUEUE_OWNER_FULL: "queue_owner_full",
         TIMED_OUT: "queue_timeout",
         CANCELLED: "queue_cancelled",
     }.get(status, "queue_unavailable")
@@ -482,6 +487,12 @@ def generate():
     if not granite_request_is_authorized():
         return granite_authentication_error()
 
+    owner_tag = request.headers.get("X-Rocky-Queue-Owner")
+    if owner_tag is None and APP_ENV != "production":
+        owner_tag = "local"  # Direct development calls share one allowance.
+    elif not re.fullmatch(r"[0-9a-f]{64}", owner_tag or ""):
+        return jsonify({"error": {"type": "bad_request", "message": "Invalid queue owner."}}), 400
+
     raw_request_body = request.get_data(cache=True)
     payload = request.get_json(silent=True)
 
@@ -532,7 +543,7 @@ def generate():
     think = ollama_think(model, reasoning or DEFAULT_REASONING_EFFORT)
     tool_options = {"tools": tools, "parallel": payload.get("parallel_tool_calls", True)} if tools else {}
 
-    ticket = INFERENCE_QUEUE.request_slot(len(raw_request_body))
+    ticket = INFERENCE_QUEUE.request_slot(len(raw_request_body), owner_tag=owner_tag)
     admission_status = ticket.wait(poll_seconds=0) if stream else ticket.wait()
     if stream and admission_status in (ADMITTED, WAITING):
         return granite_stream_response(GraniteStreamBody(

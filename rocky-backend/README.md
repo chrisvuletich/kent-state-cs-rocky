@@ -6,7 +6,7 @@ This README is for developers working in the Flask backend under `rocky-backend`
 
 - API endpoints and authorization enforcement.
 - Role-based access to users/courses/analytics data.
-- Database reads/writes (Mongita for local fallback, MongoDB for production).
+- Database reads/writes (Mongita for local development, MongoDB for production).
 - Seeded fixture ingestion under `seed-data`.
 
 ## Prerequisites
@@ -88,6 +88,19 @@ python main.py
 Default URL: `http://127.0.0.1:5001`
 
 Health check: `GET /health`
+
+In production this checks MongoDB access and required backend indexes. Index
+definitions live in `rocky_common/indexes.py`; MongoDB startup errors do not
+switch storage engines. See the [database release checks](../run-test/backend-baseline.md#phase-8-mongodb-reads-and-readiness).
+
+Microsoft sign-in provisions the hidden chat key and links pending course
+memberships. Creating a registered account also links its pending rosters.
+Routine `/auth/session-user` calls read current role and activation without
+repeating setup. Concurrent first logins update individual student entries
+without replacing the rest of the roster. If a conflicting edit persists
+after three attempts, retry sign-in. Local preview accounts refresh their
+key on first use and after a secret change. In production, have users sign
+in again after changing the hidden-key secret.
 
 ## Course key access and membership audit recovery
 
@@ -190,11 +203,31 @@ Review updates use a version number. If another administrator saves the same
 review first, the stale update receives `409 Conflict` and must be reloaded
 instead of silently overwriting the newer review.
 
-The current snapshot derives active and unresolved request counts from open
-interaction records. Requests older than four minutes are reported as
-unresolved rather than remaining active after an interrupted service process.
-Aggregate and request-list queries exclude stored prompt and response content;
-full content is retrieved only by the individual request-detail endpoint.
+The current snapshot counts registered users directly (including inactive
+accounts, excluding pending approvals) and reads open interactions without
+requiring a scheduled projection refresh. An open request becomes unresolved
+after 375 seconds by default: the larger of the Granite client timeout and
+queue wait + Ollama timeout + 15 seconds, rounded up, plus 60 seconds.
+`ROCKY_TELEMETRY_UNRESOLVED_AFTER_SECONDS` may override this with an integer
+above the full request budget. Share custom timeouts across the backend and API.
+Usage, request lists, details and exports all apply this cutoff. Filter by
+`outcome=unresolved` to inspect stale open requests. The classification
+does not rewrite their audit records or count them as terminal failures.
+
+Queue declines count as API traffic, not inference attempts. API latency
+includes queue wait; generation latency subtracts reported wait. Provider
+timings are separate. These rules also apply to older tagged queue failures.
+
+Aggregate and request-list queries exclude prompt and response content.
+MongoDB limits recent results directly for exact filters. Text and alias
+matches may still require checking candidates to return the correct total.
+Analytics exports check metadata first and load content only for selected IDs.
+Audit exports resolve account names in batches. Both export types have
+a record budget of 32 MiB of UTF-8 JSON before download formatting, for
+both CSV and JSON. Narrow the window or filters after a 413. Both analytics
+and audit exports stop after the first match above their row limit, and
+return 503 without a download if recording the export audit event fails.
+
 Valid prompt, instruction, and model-response text is retained verbatim. API
 keys, authorization headers, cookies, internal service tokens, and stored key
 hashes remain excluded because they are authentication material rather than

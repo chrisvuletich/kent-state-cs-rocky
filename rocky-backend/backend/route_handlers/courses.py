@@ -5,11 +5,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from flask import current_app, jsonify, request
+from mongita.collection import Collection as MongitaCollection
 from rocky_common.course_ids import reserve_course_id
 from rocky_common.course_keys import owner_revision, key_slot, key_is_active, is_integer
 from backend.api_key_generator import hash_api_key
 from backend.course_actions import (
-    key_guard, save_key, KeyConflict, reconcile_person_keys,
+    key_guard, save_key, KeyConflict, reconcile_person_keys, matching_courses, load_accounts,
     save_course_changes, update_group_join_settings, update_course_group_key_limit,
     validate_group_name,
 )
@@ -31,19 +32,36 @@ def _group_course_record(deps, course_id):
     return course
 
 
-def _build_user_identity_maps(users_collection, normalize_str):
-    users_by_id: dict[str, dict[str, Any]] = {}
-    users_by_email: dict[str, dict[str, Any]] = {}
-    for user in users_collection.find():
-        if not isinstance(user, dict):
-            continue
-        user_id = normalize_str(user.get("id")).lower()
-        user_email = normalize_str(user.get("email")).lower()
-        if user_id:
-            users_by_id[user_id] = user
-        if user_email:
-            users_by_email[user_email] = user
-    return users_by_id, users_by_email
+def _course_summaries(deps, visible):
+    """Only enrich authorized courses. Batch the key and account reads across courses."""
+    normalize = deps["normalize_str"]
+    by_course = {c["id"]: [] for c in visible if is_integer(c.get("id")) and c["id"] > 0}
+    identifiers = {
+        normalize(member.get(field)).lower()
+        for course in visible for member in course.get("members", [])
+        if isinstance(member, dict) and not normalize(member.get("name"))
+        for field in ("id", "email")
+    }
+    if by_course:
+        keys = deps["api_keys"]
+        query = {"course_id": {"$in": list(by_course)}}
+        options = {} if isinstance(keys, MongitaCollection) else {
+            "projection": {PENDING_COURSE_AUDIT: 0},
+        }
+        for key in keys.find(query, **options):
+            if not normalize(key.get("hash")) or key.get("deleted_at") or key.get("revoked_at"):
+                continue
+            by_course[key["course_id"]].append(key)
+            if normalize(key.get("owner_type")).lower() in ("", "person"):
+                identifiers.add(normalize(key.get("owner_id")).lower())
+
+    by_id, by_email = load_accounts(deps["users"], identifiers)
+    accounts = {**by_email, **by_id}  # Same ID-first precedence as key_is_active.
+    result = []
+    for course in visible:
+        named = _with_resolved_member_names(deps["_serialize_value"](course), by_id, by_email, normalize)
+        result.append(deps["_attach_course_key_state"](named, by_course.get(course.get("id"), []), accounts))
+    return result
 
 
 def _resolve_user_display_name(user: dict[str, Any], normalize_str) -> str:
@@ -244,59 +262,30 @@ def create_course(deps: dict[str, Any]):
 
 
 def get_courses(deps: dict[str, Any]):
-    require_requester_identity = deps["require_requester_identity"]
-    _resolve_requester_user_id = deps["_resolve_requester_user_id"]
-    courses = deps["courses"]
-    users = deps["users"]
-    _attach_course_key_state = deps["_attach_course_key_state"]
-    _serialize_value = deps["_serialize_value"]
-    filter_visible_courses = deps["filter_visible_courses"]
-    normalize_str = deps["normalize_str"]
-
-    identity = require_requester_identity()
-    if identity[0] is None:
+    email, is_admin = deps["require_requester_identity"]()
+    if email is None:
         return jsonify({"error": "Authentication headers are required."}), 401
-    email, is_admin = identity
-    requester_id = _resolve_requester_user_id(email)
-    users_by_id, users_by_email = _build_user_identity_maps(users, normalize_str)
-    result = [
-        _attach_course_key_state(
-            _with_resolved_member_names(_serialize_value(course), users_by_id, users_by_email, normalize_str)
-        )
-        for course in courses.find() if not course.get("deleted_at")
-    ]
-    return jsonify(filter_visible_courses(result, requester_id or email, is_admin))
+    requester = deps["_resolve_requester_user_id"](email) or email
+    courses = deps["courses"]
+    candidates = courses.find({}) if is_admin else matching_courses(courses, requester, requester.lower())
+    visible = deps["filter_visible_courses"](
+        [course for course in candidates if not course.get("deleted_at")], requester, is_admin,
+    )
+    return jsonify(_course_summaries(deps, visible))
 
 
 def get_course(deps: dict[str, Any], course_id: str):
-    require_requester_identity = deps["require_requester_identity"]
-    _resolve_requester_user_id = deps["_resolve_requester_user_id"]
-    courses = deps["courses"]
-    users = deps["users"]
-    get_course_record = deps["get_course_record"]
-    _attach_course_key_state = deps["_attach_course_key_state"]
-    _serialize_value = deps["_serialize_value"]
-    filter_visible_courses = deps["filter_visible_courses"]
-    normalize_str = deps["normalize_str"]
-
-    identity = require_requester_identity()
-    if identity[0] is None:
+    email, is_admin = deps["require_requester_identity"]()
+    if email is None:
         return jsonify({"error": "Authentication headers are required."}), 401
-    email, is_admin = identity
-    requester_id = _resolve_requester_user_id(email)
-    course = get_course_record(courses, course_id)
+    requester = deps["_resolve_requester_user_id"](email) or email
+    course = deps["get_course_record"](deps["courses"], course_id)
     if not course:
         return jsonify({"error": "Course not found"}), 404
-
-    users_by_id, users_by_email = _build_user_identity_maps(users, normalize_str)
-    serialized = _attach_course_key_state(
-        _with_resolved_member_names(_serialize_value(course), users_by_id, users_by_email, normalize_str)
-    )
-    visible = filter_visible_courses([serialized], requester_id or email, is_admin)
+    visible = deps["filter_visible_courses"]([course], requester, is_admin)
     if not visible:
         return jsonify({"error": "Not found"}), 404
-
-    return jsonify(visible[0])
+    return jsonify(_course_summaries(deps, visible)[0])
 
 
 def patch_course_metadata(deps: dict[str, Any], course_id: str):
@@ -1201,6 +1190,7 @@ def list_course_api_keys_route(deps: dict[str, Any], course_id: str):
     }
 
     result: list[dict[str, Any]] = []
+    entries = []
     for entry in _iter_course_api_keys(course):
         owner_type = normalize_str(entry.get("owner_type")).lower() or "person"
         owner_id = normalize_str(entry.get("owner_id")).lower()
@@ -1209,7 +1199,14 @@ def list_course_api_keys_route(deps: dict[str, Any], course_id: str):
                 continue
             if owner_type == "group" and owner_id not in requester_group_ids:
                 continue
-        result.append(_serialize_api_key_summary(entry, course))
+        entries.append(entry)
+
+    owners = {normalize_str(entry.get("owner_id")).lower() for entry in entries
+              if normalize_str(entry.get("owner_type")).lower() in ("", "person")}
+    by_id, by_email = load_accounts(deps["users"], owners)
+    accounts = {**by_email, **by_id}
+    for entry in entries:
+        result.append(_serialize_api_key_summary(entry, course, accounts=accounts))
 
     result.sort(key=lambda item: normalize_str(item.get("key_name")))
     return jsonify(_serialize_value(result))
@@ -1224,7 +1221,6 @@ def regenerate_course_api_key_route(deps: dict[str, Any], course_id: str):
     can_request_api_key = deps["can_request_api_key"]
     can_manage_people = deps["can_manage_people"]
     _get_owner_key_limit = deps["_get_owner_key_limit"]
-    _iter_course_api_keys = deps["_iter_course_api_keys"]
     _parse_iso_datetime = deps["_parse_iso_datetime"]
     regenerate_course_api_key = deps["regenerate_course_api_key"]
     resolve_course_key_owner = deps["resolve_course_key_owner"]
@@ -1335,7 +1331,7 @@ def regenerate_course_api_key_route(deps: dict[str, Any], course_id: str):
 
     owner_keys = [
         entry
-        for entry in _iter_course_api_keys(course)
+        for entry in api_keys.find({"course_id": course["id"], "owner_id": owner_id})
         if normalize_str(entry.get("owner_type")).lower() == owner_type
         and normalize_str(entry.get("owner_id")).lower() == owner_id
     ]

@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -215,6 +216,7 @@ class DeploymentSmokeTests(unittest.TestCase):
             include_queue_burst=include_queue_burst,
             telemetry_mongodb_uri="mongodb://telemetry.example/rocky_db",
             telemetry_db_name="rocky_db",
+            queue_burst_keys=tuple(f"test-key-{i}" for i in range(6)),
         )
 
     @staticmethod
@@ -224,6 +226,8 @@ class DeploymentSmokeTests(unittest.TestCase):
             immediate = all_immediate or index == 0
             records.append({
                 "_id": request_id,
+                "actor": {"user_id": f"synthetic-{index}"},
+                "credential": {"owner_type": "person"},
                 "state": "terminal",
                 "outcome": "completed",
                 "queue": {
@@ -457,6 +461,46 @@ class DeploymentSmokeTests(unittest.TestCase):
         self.assertIs(post_calls[1][2]["json"]["stream"], True)
         self.assertIs(post_calls[2][2]["json"]["stream"], False)
 
+    def test_queue_evidence_requires_distinct_owners_and_scopes_groups_by_course(self):
+        ids = list("abcdef")
+        rows = self.queue_evidence(ids)
+        check = smoke.DeploymentSmoke(self.config(), queue_evidence_loader=lambda *_: rows)
+        rows[1]["actor"] = rows[0]["actor"]
+        passed, detail = check.check_queue_evidence(ids)
+        self.assertFalse(passed)
+        self.assertNotIn("synthetic-", detail)
+        for row in rows[:2]:
+            row.update(credential={"owner_type": "group"}, course={"group_id": "g", "course_id": 1})
+        self.assertFalse(check.check_queue_evidence(ids)[0])
+        rows[1]["course"]["course_id"] = 2
+        self.assertTrue(check.check_queue_evidence(ids)[0])
+        del rows[2]["actor"]
+        self.assertFalse(check.check_queue_evidence(ids)[0])
+        rows[2]["actor"] = "malformed"
+        self.assertFalse(check.check_queue_evidence(ids)[0])
+
+    def test_owner_limit_requires_owner_specific_decline_then_successful_recovery(self):
+        model = smoke.ModelInfo("course-model", True, True)
+        for reason in ("queue_full", "queue_owner_full"):
+            replies = iter([
+                FakeResponse(503, {"error": {"code": "model_busy"}}, {"x-request-id": "busy", "Retry-After": "2"}),
+                *(FakeResponse(200, {"status": "completed", "model": model.model_id,
+                                     "output_text": "OK", "usage": {}}, {"x-request-id": rid})
+                  for rid in ("first", "second")),
+            ])
+            records = [
+                {"_id": rid, "credential": {"owner_type": "person"}, "actor": {"user_id": "one"},
+                 "queue": {"status": status}} for rid, status in (
+                     ("busy", reason), ("first", "not_queued"), ("second", "admitted"))
+            ]
+            session = FakeSession(successful_routes())
+            checker = smoke.DeploymentSmoke(self.config(), session=session,
+                                            burst_request=lambda *_a, **_kw: closing(next(replies)),
+                                            queue_evidence_loader=lambda *_: records)
+            checks = checker.check_owner_limit(model)
+            self.assertEqual(all(check.passed for check in checks), reason == "queue_owner_full")
+            self.assertEqual(len(session.calls), int(reason == "queue_owner_full"))
+
     def test_queue_burst_submits_six_concurrent_bounded_requests(self):
         calls = []
         state_lock = threading.Lock()
@@ -509,6 +553,8 @@ class DeploymentSmokeTests(unittest.TestCase):
         )
         self.assertEqual(len(calls), smoke.QUEUE_BURST_REQUESTS)
         self.assertEqual(maximum_active, smoke.QUEUE_BURST_REQUESTS)
+        self.assertEqual({kwargs["headers"]["Authorization"] for _, kwargs in calls},
+                         {f"Bearer test-key-{i}" for i in range(6)})
         self.assertTrue(all(
             "max_output_tokens" not in call[1]["json"]
             and call[1]["json"]["store"] is False
@@ -776,6 +822,7 @@ class DeploymentSmokeTests(unittest.TestCase):
                 "--include-image",
                 "--include-advertised",
                 "--include-queue-burst",
+                "--include-owner-limit",
             ]
         )
         with patch.dict(
@@ -783,6 +830,7 @@ class DeploymentSmokeTests(unittest.TestCase):
             {
                 "ROCKY_API_KEY": "sk_kent_secret",
                 "ROCKY_EXPECTED_MODEL": "course-model",
+                "ROCKY_QUEUE_EXTRA_KEYS": "extra-a extra-b extra-c extra-d extra-e",
                 "ROCKY_LIVE_MONGODB_URI": "mongodb://telemetry.example/rocky_db",
                 "ROCKY_LIVE_DB_NAME": "rocky_db",
             },
@@ -796,8 +844,19 @@ class DeploymentSmokeTests(unittest.TestCase):
         self.assertTrue(config.include_image)
         self.assertTrue(config.include_advertised)
         self.assertTrue(config.include_queue_burst)
+        self.assertTrue(config.include_owner_limit)
         self.assertNotIn("sk_kent_secret", repr(config))
+        self.assertNotIn("extra-a", repr(config))
+        self.assertEqual(len(config.queue_burst_keys), 6)
         self.assertNotIn("mongodb://telemetry.example", repr(config))
+
+    def test_burst_rejects_missing_or_repeated_keys_before_sending(self):
+        args = smoke.parse_args(["--base-url", "https://rocky.example", "--include-queue-burst"])
+        for keys in ("", "a b c d", "a b c d a", "a b c d primary"):
+            with patch.dict(os.environ, {"ROCKY_API_KEY": "primary", "ROCKY_QUEUE_EXTRA_KEYS": keys,
+                                        "ROCKY_LIVE_DB_NAME": "test", "ROCKY_LIVE_MONGODB_URI": "test"}):
+                with self.assertRaisesRegex(ValueError, "ROCKY_QUEUE_EXTRA_KEYS"):
+                    smoke.build_config(args)
 
     def test_configuration_rejects_missing_key_and_invalid_url(self):
         with patch.dict(os.environ, {"ROCKY_API_KEY": ""}, clear=False):

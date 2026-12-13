@@ -10,14 +10,16 @@ from pathlib import Path
 
 from bson import ObjectId
 from bson.errors import InvalidId
-from flask import Flask, jsonify, request
+from flask import Flask, g, has_request_context, jsonify, request
+from pymongo.errors import PyMongoError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from rocky_common.course_keys import key_is_active, owner_key_limit, is_integer, key_slot
+from rocky_common.indexes import IndexReadiness, backend_indexes
 
 from backend.authz import get_requester, require_admin, require_internal_proxy, require_requester_identity
 from backend.course_actions import (
-    KeyConflict, add_course_members,
+    KeyConflict, RosterBusy, add_course_members,
     add_group_members,
     apply_course_metadata_patch,
     can_manage_api_keys,
@@ -78,6 +80,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("rocky.backend")
 
 collections: Collections = build_collections(settings)
+backend_index_readiness = IndexReadiness(backend_indexes)
 users = collections.users
 whitelist_users = collections.whitelist_users
 courses = collections.courses
@@ -111,6 +114,17 @@ def _bad_request(message: str):
     return jsonify({"error": message}), 400
 
 
+@app.errorhandler(PyMongoError)
+def _database_unavailable(error):
+    logger.warning("database.unavailable error_type=%s", type(error).__name__)
+    return jsonify({"error": "Database temporarily unavailable."}), 503
+
+
+@app.errorhandler(RosterBusy)
+def _roster_busy(error):
+    return jsonify({"error": "Course roster is changing. Please retry sign-in."}), 503
+
+
 @app.errorhandler(KeyConflict)
 @app.errorhandler(audit_handlers.AuditConflict)
 def _write_conflict(error):
@@ -128,21 +142,12 @@ def _iter_course_api_keys(course: dict[str, Any]) -> list[dict[str, Any]]:
     return list(api_keys.find({"course_id": course["id"]}))
 
 
-def _get_active_course_api_key(course: dict[str, Any]):
-    # Check newest first instead of reading every key owner's account merely
-    # to display whether a course has an active key.
-    for entry in sorted(_iter_course_api_keys(course), key=lambda item: normalize_str(item.get("created")), reverse=True):
-        if normalize_str(entry.get("hash")) and key_is_active(entry, courses, users, course=course):
-            return entry
-    return None
-
-
 def _get_owner_key_limit(course, owner_type, owner_id, account=None):
     return owner_key_limit(course, owner_type, owner_id,
                            admin_owner=bool(account and account.get("_id") and _user_role(account) == "admin"))
 
 
-def _serialize_api_key_summary(entry: dict[str, Any], course=None) -> dict[str, Any]:
+def _serialize_api_key_summary(entry: dict[str, Any], course=None, *, accounts=None) -> dict[str, Any]:
     slot_index = key_slot(entry)
     return {
         "key_id": normalize_str(entry.get("key_id")),
@@ -153,19 +158,23 @@ def _serialize_api_key_summary(entry: dict[str, Any], course=None) -> dict[str, 
         "created": entry.get("created"),
         "course_id": entry.get("course_id"),
         "has_hash": bool(normalize_str(entry.get("hash"))),
-        "is_active": key_is_active(entry, courses, users, course=course),
+        "is_active": key_is_active(entry, courses, users, course=course, accounts=accounts),
     }
 
 
-def _attach_course_key_state(course: dict[str, Any]) -> dict[str, Any]:
+def _attach_course_key_state(course, keys, accounts):
     attached = dict(course)
-    active_key = _get_active_course_api_key(course)
-    attached["has_api_key"] = active_key is not None
-    if isinstance(active_key, dict):
-        attached["api_key_owner_type"] = normalize_str(active_key.get("owner_type")).lower() or None
-        attached["api_key_owner_id"] = normalize_str(active_key.get("owner_id")) or None
-        attached["api_key_group_created_by"] = normalize_str(active_key.get("group_created_by")) or None
-        attached["api_key_created"] = active_key.get("created")
+    attached["has_api_key"] = False
+    for key in sorted(keys, key=lambda item: normalize_str(item.get("created")), reverse=True):
+        if normalize_str(key.get("hash")) and key_is_active(key, course=course, accounts=accounts):
+            attached.update(
+                has_api_key=True,
+                api_key_owner_type=normalize_str(key.get("owner_type")).lower() or None,
+                api_key_owner_id=normalize_str(key.get("owner_id")) or None,
+                api_key_group_created_by=normalize_str(key.get("group_created_by")) or None,
+                api_key_created=key.get("created"),
+            )
+            break
     return attached
 
 
@@ -283,6 +292,7 @@ def reject_inactive_requester():
         return None
 
     user_record = _resolve_user_record(None, email)
+    g.requester = (email, user_record)
     if admin and (not user_record or not user_record.get("_id") or _user_role(user_record) != "admin"):
         return jsonify({"error": "Administrator access is no longer available."}), 403
     if user_record is not None and not _is_user_active(user_record):
@@ -320,7 +330,8 @@ def _normalize_oauth_payload(payload: Any):
 
 
 def _resolve_requester_user_id(email: str) -> str:
-    user_record = _resolve_user_record(None, email)
+    checked = g.get("requester") if has_request_context() else None
+    user_record = checked[1] if checked and checked[0] == email else _resolve_user_record(None, email)
     if user_record:
         user_id = normalize_str(user_record.get("id") or user_record.get("_id"))
         if user_id:
@@ -478,6 +489,11 @@ def _route_deps() -> dict[str, Any]:
 
 @app.route("/health", methods=["GET"])
 def health_check():
+    if settings.app_env == "production":
+        users.find_one({"_id": "__rocky_readiness__"}, {"_id": 1})
+        if not backend_index_readiness.check(users.database):
+            logger.warning("readiness.backend_indexes_unavailable")
+            return jsonify({"ok": False, "env": settings.app_env}), 503
     return content_handlers.health_check(_route_deps())
 
 

@@ -114,6 +114,7 @@ def healthy_routes():
                     "queued_bytes": 0,
                     "max_active_requests": 1,
                     "max_waiting_requests": 12,
+                    "max_per_owner": 2,
                     "max_queued_bytes": 64 * 1024 * 1024,
                 },
                 "queue_configuration_matches": True,
@@ -136,6 +137,7 @@ def healthy_routes():
                     "queued_bytes": 0,
                     "max_active_requests": 1,
                     "max_waiting_requests": 12,
+                    "max_per_owner": 2,
                     "max_queued_bytes": 64 * 1024 * 1024,
                 },
             },
@@ -620,6 +622,7 @@ class RockyDoctorTests(unittest.TestCase):
                 "ROCKY_GRANITE_TIMEOUT_SECONDS": "nan",
                 "ROCKY_GRANITE_MAX_CONCURRENT": "0",
                 "ROCKY_GRANITE_QUEUE_CAPACITY": "-1",
+                "ROCKY_GRANITE_QUEUE_MAX_PER_OWNER": "-1",
                 "ROCKY_GRANITE_QUEUE_MAX_BYTES": "unbounded",
                 "ROCKY_GRANITE_QUEUE_HEARTBEAT_SECONDS": "0.09",
                 "BODY_SIZE_LIMIT": "unbounded",
@@ -653,6 +656,7 @@ class RockyDoctorTests(unittest.TestCase):
         self.assertIn("ROCKY_GRANITE_TIMEOUT_SECONDS must be a finite number", runtime_check.detail)
         self.assertIn("ROCKY_GRANITE_MAX_CONCURRENT must be at least 1", runtime_check.detail)
         self.assertIn("ROCKY_GRANITE_QUEUE_CAPACITY must be at least 0", runtime_check.detail)
+        self.assertIn("ROCKY_GRANITE_QUEUE_MAX_PER_OWNER must be at least 0", runtime_check.detail)
         self.assertIn("ROCKY_GRANITE_QUEUE_MAX_BYTES must be an integer", runtime_check.detail)
         self.assertIn(
             "BODY_SIZE_LIMIT must be a positive byte size such as 10M",
@@ -768,6 +772,7 @@ class RockyDoctorTests(unittest.TestCase):
         values.update(
             {
                 "ROCKY_TELEMETRY_ENABLED": "false",
+                "ROCKY_TELEMETRY_UNRESOLVED_AFTER_SECONDS": "240",
                 "ROCKY_HARDWARE_TELEMETRY_ENABLED": "true",
                 "ROCKY_HARDWARE_METRICS_URL": "not-a-url",
                 "ROCKY_HARDWARE_METRICS_TOKEN": "replace-with-a-token",
@@ -781,6 +786,7 @@ class RockyDoctorTests(unittest.TestCase):
 
         runtime_check = next(check for check in checks if check.name == "runtime settings")
         self.assertIn("ROCKY_TELEMETRY_ENABLED must be true", runtime_check.detail)
+        self.assertIn("ROCKY_TELEMETRY_UNRESOLVED_AFTER_SECONDS", runtime_check.detail)
         self.assertIn("ROCKY_HARDWARE_METRICS_TOKEN", runtime_check.detail)
         failures = {check.name for check in checks if check.failed}
         self.assertIn("hardware metrics URL", failures)

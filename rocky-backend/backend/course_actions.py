@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from bson import ObjectId
 from bson.errors import InvalidId
+from mongita.collection import Collection as MongitaCollection
 from pymongo.errors import DuplicateKeyError
 
 from rocky_common.course_keys import owner_revision, is_integer
@@ -149,6 +150,28 @@ def _set_course_member_lists(course: dict[str, Any]) -> None:
 
     if not isinstance(course.get("is_active"), bool):
         course["is_active"] = True
+
+
+def load_accounts(users, identifiers):
+    identifiers = identifiers - {""}
+    if not identifiers:
+        return {}, {}
+    queries = [{field: {"$in": sorted(identifiers)}} for field in ("id", "email")]
+    if isinstance(users, MongitaCollection):
+        rows = (row for query in queries for row in users.find(query))
+    else:
+        projection = {field: 1 for field in (
+            "id", "email", "first_name", "last_name", "name", "is_active",
+            "account_revision", "role", "is_admin",
+        )}
+        rows = users.find({"$or": queries}, projection)
+    by_id, by_email = {}, {}
+    for row in rows:
+        if normalize_str(row.get("id")):
+            by_id[row["id"].lower()] = row
+        if normalize_str(row.get("email")):
+            by_email[row["email"].lower()] = row
+    return by_id, by_email
 
 
 def _lookup_user(users_collection, identifier: str):
@@ -368,6 +391,8 @@ def add_course_members(course: dict[str, Any], users_collection, payload: Any, r
         if uid:
             by_id[uid] = key
 
+    incoming = []
+    identifiers = set()
     for entry in members_payload:
         if not isinstance(entry, dict):
             raise ValueError("each member must be an object.")
@@ -382,8 +407,12 @@ def add_course_members(course: dict[str, Any], users_collection, payload: Any, r
         if not member_email and not member_id:
             raise ValueError("each member requires an email.")
 
-        lookup_identifier = member_id or member_email
-        user = _lookup_user(users_collection, lookup_identifier)
+        incoming.append((member_id, member_email, entry.get("key_limit", 1)))
+        identifiers.update((member_id, member_id.lower(), member_email))
+
+    users_by_id, users_by_email = load_accounts(users_collection, identifiers)
+    for member_id, member_email, key_limit in incoming:
+        user = users_by_id.get(member_id.lower()) if member_id else users_by_email.get(member_email)
         if user:
             resolved_id = normalize_str(user.get("id")) or None
             resolved_email = normalize_str(user.get("email")).lower()
@@ -392,7 +421,7 @@ def add_course_members(course: dict[str, Any], users_collection, payload: Any, r
             name = f"{normalize_str(user.get('first_name'))} {normalize_str(user.get('last_name'))}".strip() or None
         else:
             if member_id or not is_valid_email(member_email):
-                raise ValueError(f"Unknown user: {lookup_identifier}")
+                raise ValueError(f"Unknown user: {member_id or member_email}")
 
             resolved_email = (member_email or member_id).lower()
             resolved_id = None
@@ -410,7 +439,7 @@ def add_course_members(course: dict[str, Any], users_collection, payload: Any, r
             raise ValueError("Duplicate course member.")
         if not existing:
             existing = {"enrollment_id": uuid4().hex,
-                        "key_limit": entry.get("key_limit", 1) if creating else 1}
+                        "key_limit": key_limit if creating else 1}
         existing.update(id=resolved_id, email=resolved_email,
                         name=name or existing.get("name"),
                         key_limit=min(course.get("instructor_handout_limit", 2), existing.get("key_limit", 1)))
@@ -425,6 +454,44 @@ def add_course_members(course: dict[str, Any], users_collection, payload: Any, r
     return course
 
 
+def matching_courses(collection, *identifiers):
+    """Indexed candidate selection, not authorization. Mongita lacks nested array matching."""
+    values = sorted({value for value in identifiers if value})
+    if not values:
+        return []
+    if isinstance(collection, MongitaCollection):
+        return collection.find({})
+    fields = ("members.id", "members.email", "instructor_id", "instructor_email", "ta_ids", "ta_emails")
+    return collection.find({"$or": [{field: {"$in": values}} for field in fields]})
+
+
+class RosterBusy(Exception):
+    """A concurrent roster change prevented linking a pending account."""
+
+
+def _save_identity(collection, before, course, uid):
+    # Different students frequently sign in against the same imported roster.
+    # Guard the original entry (including enrollment identity), not its neighbors.
+    changed = [i for i, member in enumerate(course.get("members", []))
+               if member != before["members"][i]]
+    staff_changed = any(course.get(k) != before.get(k) for k in ("instructor_id", "ta_ids"))
+    if (not isinstance(collection, MongitaCollection) and len(changed) == 1
+            and not staff_changed and isinstance(before.get("student_ids", []), list)):
+        index = changed[0]
+        original = before["members"][index]
+        if original.get("id") in (None, "", uid) or original["id"] not in before.get("student_ids", []):
+            field = f"members.{index}"
+            guard = {"_id": before["_id"], "deleted_at": None, field: {"$eq": original}}
+            result = collection.update_one(guard, {
+                "$set": {field: course["members"][index]}, "$addToSet": {"student_ids": uid},
+            })
+            return bool(result.matched_count)
+
+    # Staff aliases, legacy student lists and local Mongita need a full rebuild.
+    _set_course_member_lists(course)
+    return save_course_changes(collection, before, course)
+
+
 def reconcile_course_members_for_user(courses_collection, user_record: dict[str, Any]) -> int:
     user_email = normalize_str(user_record.get("email")).lower()
     user_id = normalize_str(user_record.get("id"))
@@ -435,24 +502,30 @@ def reconcile_course_members_for_user(courses_collection, user_record: dict[str,
     if not user_email or not user_id:
         return 0
 
-    # Mongita lacks MongoDB's array-of-document lookups.
-    query = {} if type(courses_collection).__module__.startswith("mongita") else {
-        "$or": [{"members.id": user_id}, {"members.email": user_email},
-                {"instructor_id": user_email}, {"instructor_email": user_email},
-                {"ta_ids": user_email}, {"ta_emails": user_email}]}
     updated_courses = 0
     keys = courses_collection.database["api_keys"]
-    for course in courses_collection.find(query):
+    options = {} if isinstance(keys, MongitaCollection) else {"projection": {"course_id": 1}}
+    pending = keys.find({"owner_id": user_email, "owner_type": "person"}, **options)
+    pending_courses = {row.get("course_id") for row in pending if is_integer(row.get("course_id"))}
+    for course in matching_courses(courses_collection, user_id, user_email):
         if course.get("deleted_at") or not is_integer(course.get("id")):
             continue
-        before = deepcopy(course)
         try:
-            if _link_course_identity(course, user_email, user_id, display_name):
-                _set_course_member_lists(course)
-                if not save_course_changes(courses_collection, before, course):
-                    continue  # Retry just this roster on the next refresh.
-                updated_courses += 1
-            if course_is_visible_to_requester(course, user_id, False):
+            for attempt in range(3):
+                if attempt:
+                    course = courses_collection.find_one({"_id": course["_id"]})
+                    if not course or course.get("deleted_at"):
+                        break
+                before = deepcopy(course)
+                if not _link_course_identity(course, user_email, user_id, display_name):
+                    break
+                if _save_identity(courses_collection, before, course, user_id):
+                    updated_courses += 1
+                    break
+            else:
+                raise RosterBusy()
+            if (course and not course.get("deleted_at") and course["id"] in pending_courses
+                    and course_is_visible_to_requester(course, user_id, False)):
                 reconcile_person_keys(keys, user_email, user_id, course_id=course["id"])
         except KeyConflict:
             # Never merge ambiguous accounts or block unrelated classes at login.

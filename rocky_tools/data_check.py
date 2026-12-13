@@ -1,37 +1,9 @@
 """Aggregate-only preflight. No application imports that initialize storage."""
 from datetime import datetime, timedelta, timezone
 
-from backend.storage import backend_indexes
+from rocky_common.indexes import missing_indexes, required_indexes
 from rocky_common.course_keys import key_is_active, key_slot, is_integer
 from rocky_common.course_ids import course_high_water
-
-
-def required_indexes():
-    yield from backend_indexes()
-    # Additional indexes owned by the public API, not the website backend.
-    yield "conversations", [("conversation_id", 1), ("user_id", 1)], {"unique": True}
-    yield "conversations", [("user_id", 1), ("updated_at", -1)], {}
-    yield "messages", [("conversation_id", 1), ("user_id", 1), ("created_at", 1), ("_id", 1)], {}
-    yield "responses", [("response_id", 1), ("owner_scope", 1)], {"unique": True}
-    yield "telemetry_interactions", [("state", 1), ("received_at", 1)], {}
-    yield "telemetry_interactions", [("credential.key_id", 1), ("received_at", -1)], {}
-    yield "rate_limit_windows", [("expires_at", 1)], {"expireAfterSeconds": 0}
-
-
-def missing_indexes(db):
-    indexes = {}
-    for name, fields, options in required_indexes():
-        if name not in indexes:
-            indexes[name] = list(db[name].list_indexes())
-        if not any(
-            list(index["key"].items()) == fields
-            and not index.get("hidden") and not index.get("sparse")
-            and all(index.get(k) == options.get(k)
-                    for k in ("partialFilterExpression", "expireAfterSeconds"))
-            and bool(index.get("unique")) == bool(options.get("unique"))
-            for index in indexes[name]
-        ):
-            yield name, fields
 
 
 def norm(value):

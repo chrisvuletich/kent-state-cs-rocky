@@ -3,10 +3,13 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
+from itertools import islice
 from datetime import datetime, timezone
 from typing import Any
 
 from bson import ObjectId
+from mongita.collection import Collection as MongitaCollection
 from mongita.errors import DuplicateKeyError as MongitaDuplicateKeyError
 from pymongo.errors import DuplicateKeyError
 from flask import Response, jsonify, request
@@ -217,7 +220,7 @@ AUDITED_COLLECTIONS = ("courses", "users", "whitelist_users", "api_keys")
 
 
 def pending_documents(collection):
-    if type(collection).__module__.startswith("mongita"):
+    if isinstance(collection, MongitaCollection):
         return (row for row in collection.find({}) if row.get(PENDING_COURSE_AUDIT))
     return collection.find({"_pending_audit_events.0": {"$exists": True}},
                            {PENDING_COURSE_AUDIT: 1})
@@ -237,10 +240,67 @@ def audit_backlog(db, *, apply=False):
     return result
 
 
-def _audit_rows(deps: dict[str, Any]):
+AUDIT_EXPORT_BYTES = 32 * 1024 * 1024
+
+
+class AuditExportTooLarge(Exception):
+    pass
+
+
+def _audit_people(deps, batch):
+    normalize = deps["normalize_str"]
+    identifiers = {normalize(row.get("u_id")).lower() for row in batch} - {""}
+    if not identifiers:
+        return {}
+    ids = sorted(identifiers)
+    lookup = [*ids, *(ObjectId(value) for value in ids if ObjectId.is_valid(value))]
+    query = {"$or": [{"id": {"$in": ids}}, {"email": {"$in": ids}}, {"_id": {"$in": lookup}}]}
+    projection = {field: 1 for field in ("id", "email", "first_name", "last_name", "role", "is_admin")}
+    people = {}
+    for collection in (deps["users"], deps["whitelist_users"]):
+        if isinstance(collection, MongitaCollection):
+            records = collection.find({})
+        else:
+            records = collection.find(query, projection)
+        for person in records:
+            for field in ("id", "email", "_id"):
+                identifier = str(person.get(field) or "").strip().lower()
+                if identifier in identifiers:
+                    people[identifier] = person
+    return people
+
+
+def _audit_candidates(collection, action, course, date_from, date_to):
+    query = {}
+    if not isinstance(collection, MongitaCollection):
+        if date_from or date_to:
+            query["created"] = {}
+            if date_from:
+                query["created"]["$gte"] = date_from
+            if date_to:
+                query["created"]["$lt"] = date_to + "\uffff"
+        if action:
+            # Match the small indexed vocabulary, including historical labels.
+            actions = [name for name in collection.distinct("event_type")
+                       if isinstance(name, str) and action in name.lower()]
+            if not actions:
+                return
+            query["event_type"] = {"$in": actions}
+        if course and len(course) <= 256:
+            query["c_id"] = re.compile(re.escape(course), re.IGNORECASE)
+    for row in collection.find(query):
+        created = str(row.get("created") or "")[:10]
+        if (date_from and created < date_from) or (date_to and created > date_to):
+            continue
+        if action not in str(row.get("event_type") or "").lower():
+            continue
+        if course not in str(row.get("c_id") or "").lower():
+            continue
+        yield row
+
+
+def _audit_rows(deps: dict[str, Any], *, export_limit=None):
     api_history = deps["api_history"]
-    users = deps["users"]
-    whitelist_users = deps["whitelist_users"]
     normalize_str = deps["normalize_str"]
     _serialize_value = deps["_serialize_value"]
 
@@ -254,39 +314,36 @@ def _audit_rows(deps: dict[str, Any]):
     action = normalize_str(request.args.get("action")).lower()
     date_from = normalize_str(request.args.get("date_from"))
     date_to = normalize_str(request.args.get("date_to"))
-    people = list(users.find()) + list(whitelist_users.find())
-    people_by_identifier: dict[str, dict[str, Any]] = {}
-    for person in people:
-        for identifier in (person.get("email"), person.get("id"), person.get("_id")):
-            normalized_identifier = normalize_str(identifier).lower()
-            if normalized_identifier:
-                people_by_identifier[normalized_identifier] = person
-
+    candidates = _audit_candidates(api_history, action, course, date_from, date_to)
+    size = 0
     rows = []
-    for record in api_history.find():
-        row = _serialize_value(record)
-        user_identifier = normalize_str(row.get("u_id")).lower()
-        person = people_by_identifier.get(user_identifier, {})
-        display_name = " ".join(filter(None, [normalize_str(person.get("first_name")), normalize_str(person.get("last_name"))])).strip()
-        row["user_email"] = normalize_str(person.get("email")).lower() or user_identifier
-        row["user_name"] = display_name or row["user_email"] or "Unknown user"
-        stored_role = normalize_str(person.get("role")).lower()
-        row["user_role"] = stored_role if stored_role in {"student", "instructor", "admin"} else ("admin" if person.get("is_admin") else "student")
-        haystack = " ".join([row["user_name"], row["user_email"], normalize_str(row.get("c_id")), normalize_str(row.get("event_type"))]).lower()
-        created = normalize_str(row.get("created"))
-        if search and search not in haystack:
-            continue
-        if role and row["user_role"] != role:
-            continue
-        if course and course not in normalize_str(row.get("c_id")).lower():
-            continue
-        if action and action not in normalize_str(row.get("event_type")).lower():
-            continue
-        if date_from and created[:10] < date_from:
-            continue
-        if date_to and created[:10] > date_to:
-            continue
-        rows.append(row)
+    while True:
+        batch_size = min(200, export_limit + 1 - len(rows)) if export_limit else 200
+        batch = [_serialize_value(row) for row in islice(candidates, batch_size)]
+        if not batch:
+            break
+        people = _audit_people(deps, batch)
+        for row in batch:
+            identifier = normalize_str(row.get("u_id")).lower()
+            person = people.get(identifier, {})
+            name = " ".join(normalize_str(person.get(k)) for k in ("first_name", "last_name")).strip()
+            row["user_email"] = normalize_str(person.get("email")).lower() or identifier
+            row["user_name"] = name or row["user_email"] or "Unknown user"
+            stored_role = normalize_str(person.get("role")).lower()
+            row["user_role"] = stored_role if stored_role in {"student", "instructor", "admin"} else (
+                "admin" if person.get("is_admin") else "student")
+            if role and row["user_role"] != role:
+                continue
+            if search and search not in " ".join(normalize_str(row.get(k)) for k in (
+                    "user_name", "user_email", "c_id", "event_type")).lower():
+                continue
+            if export_limit:
+                size += len(json.dumps(row, ensure_ascii=False, default=str).encode("utf-8"))
+                if size > AUDIT_EXPORT_BYTES:
+                    raise AuditExportTooLarge()
+            rows.append(row)
+        if export_limit and len(rows) > export_limit:
+            break
 
     rows.sort(key=lambda item: normalize_str(item.get("created")), reverse=True)
     return rows
@@ -339,11 +396,14 @@ def get_audit_export(deps: dict[str, Any]):
     if limit < 1 or limit > AUDIT_EXPORT_LIMIT:
         return jsonify({"error": f"limit must be between 1 and {AUDIT_EXPORT_LIMIT}."}), 400
 
-    rows = _audit_rows(deps)
+    try:
+        rows = _audit_rows(deps, export_limit=limit)
+    except AuditExportTooLarge:
+        return jsonify({"error": "Export content is too large. Choose a shorter date range or add filters."}), 413
     if len(rows) > limit:
         return jsonify({
             "error": (
-                f"This export contains {len(rows):,} rows, which exceeds the {limit:,}-row limit. "
+                f"This export exceeds the {limit:,}-row limit. "
                 "Choose a shorter date range or add filters."
             )
         }), 413
@@ -357,6 +417,7 @@ def get_audit_export(deps: dict[str, Any]):
         )
     except Exception as error:
         deps["logger"].error("audit.export_audit_failed error_type=%s", type(error).__name__)
+        return jsonify({"error": "Export audit unavailable. Try again shortly."}), 503
 
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     filename = f"rocky-audit-{stamp}.{export_format}"

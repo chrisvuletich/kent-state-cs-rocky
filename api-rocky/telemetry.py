@@ -23,6 +23,7 @@ QUEUE_STATUSES = {
     "admitted",
     "queue_full",
     "queue_memory_full",
+    "queue_owner_full",
     "timed_out",
     "cancelled",
 }

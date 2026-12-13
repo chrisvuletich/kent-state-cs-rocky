@@ -8,8 +8,8 @@ from uuid import uuid4
 from bson import ObjectId
 from flask import jsonify, request
 from mongita.errors import DuplicateKeyError as LocalDuplicate
-from pymongo.errors import DuplicateKeyError
-from backend.course_actions import key_guard
+from pymongo.errors import DuplicateKeyError, PyMongoError
+from backend.course_actions import RosterBusy, key_guard
 from backend.route_handlers.audit import (
     AuditConflict, audited_update, build_audit_event, flush_audit, stage_course_audit,
 )
@@ -166,6 +166,11 @@ def create_user(deps: dict[str, Any]):
     cleaned["settings"] = _default_user_settings()
     with account_edit(deps), edit_lock(deps, "identity:" + cleaned["email"]):
         insert_account(deps, users, cleaned, "user-created", "user")
+    try:
+        deps["reconcile_course_members_for_user"](deps["courses"], cleaned)
+    except (PyMongoError, RosterBusy) as error:
+        # The account is committed. Sign-in retries pending links, not the insert.
+        deps["logger"].warning("account.roster_sync_pending error_type=%s", type(error).__name__)
     return jsonify({"message": "User created"})
 
 

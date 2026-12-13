@@ -70,22 +70,32 @@ The planned settings and initial rollout values are:
 | --- | ---: | --- |
 | `ROCKY_GRANITE_MAX_CONCURRENT` | `1` | Maximum active Ollama inferences. |
 | `ROCKY_GRANITE_QUEUE_CAPACITY` | `12` | Maximum waiting requests. `0` disables waiting. |
+| `ROCKY_GRANITE_QUEUE_MAX_PER_OWNER` | `2` | Maximum active plus waiting requests per owner. `0` disables only this limit. |
 | `ROCKY_GRANITE_QUEUE_MAX_BYTES` | `67108864` | Aggregate body-byte budget for waiting requests. |
 | `ROCKY_GRANITE_QUEUE_WAIT_SECONDS` | `120` | Maximum time a ticket may wait. |
 | `ROCKY_GRANITE_QUEUE_HEARTBEAT_SECONDS` | `10` | Maximum interval between private streaming heartbeats while waiting or active; minimum `0.1`. |
 
-The implementation recognizes all five settings. Phase 6 aligns the repository
-and deployment examples on the 120-second wait and the timeout ladder below.
+Keep these settings aligned on Rocky's API and model bridge. Readiness checks
+the owner limit as well as the global limits and timeout ladder below.
 
 ## Admission rules
 
 Granite must authenticate, parse, and validate a request before it can consume
 queue capacity. Invalid or unauthorized requests must never enter the queue.
 
+Rocky derives the private `X-Rocky-Queue-Owner` header from the authenticated
+person or the pair (course ID, group ID), never a client-supplied tag. A trusted
+website proxy supplies the signed-in user ID. Keys without an owner fall back
+to the public key ID. The tag is a SHA-256 HMAC using the bridge secret; it
+stays out of Ollama requests, queue telemetry and public responses. Production
+requires a 64-character lowercase hexadecimal tag. Direct development calls
+without it share a single local allowance.
+
 Admission is decided under one synchronization lock:
 
-1. If an inference slot is available and no older ticket is waiting, admit the
-   request immediately.
+1. Expire old waiters and promote eligible tickets. Reject arrivals already
+   at their owner's limit without taking a slot or charging queued bytes.
+   Otherwise, admit immediately if a slot is available and no older ticket waits.
 2. Otherwise, reject the request if adding it would exceed the waiting-request
    capacity or queued-byte budget.
 3. Otherwise, append one ticket to the tail of the FIFO queue.
@@ -112,6 +122,7 @@ Each ticket has one terminal admission result:
 - `admitted`
 - `queue_full`
 - `queue_memory_full`
+- `queue_owner_full`
 - `timed_out`
 - `cancelled`
 
@@ -136,7 +147,7 @@ When the queue cannot accept the request or its wait expires before response
 headers are sent, Granite returns an ordinary JSON `503` error with:
 
 - internal error type `model_busy`;
-- a safe queue reason of `queue_full`, `queue_memory_full`, or `queue_timeout`;
+- a safe queue reason of `queue_full`, `queue_owner_full`, `queue_memory_full`, or `queue_timeout`;
 - a positive whole-second `Retry-After` header; and
 - no prompt, credential, provider response, or internal exception details.
 
@@ -222,7 +233,7 @@ records.
 
 Each generation interaction records a bounded `queue` object containing:
 
-- `status`: `not_queued`, `admitted`, `queue_full`, `queue_memory_full`,
+- `status`: `not_queued`, `admitted`, `queue_full`, `queue_owner_full`, `queue_memory_full`,
   `timed_out`, or `cancelled`;
 - `initial_position`;
 - `depth_on_arrival`;
@@ -290,10 +301,10 @@ workers is not an acceptable substitute because it would split the queue.
 
 The implementation is complete only when automated tests demonstrate:
 
-1. Six simultaneous validated requests are admitted in FIFO order with one
+1. Six simultaneous validated requests from six owners are admitted in FIFO order with one
    active inference and without immediate `model_busy` failures.
 2. Active inference never exceeds the configured maximum.
-3. Queue count and byte limits reject excess work deterministically.
+3. Owner, queue count and byte limits reject excess work deterministically.
 4. Buffered and streaming requests share the same admission order.
 5. Queued and active silent streams remain connected through private
    heartbeats.

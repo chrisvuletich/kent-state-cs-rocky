@@ -3,8 +3,11 @@ from __future__ import annotations
 import argparse
 import logging
 import signal
+import sys
+from pathlib import Path
 from threading import Event
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.config import get_settings
 from backend.hardware_sampler import HardwareSampler
 from backend.storage import build_collections

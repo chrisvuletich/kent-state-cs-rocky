@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
+from rocky_common.telemetry_policy import unresolved_after_seconds
 
 
 VALID_APP_ENVS = {"development", "testing", "production"}
@@ -33,6 +34,7 @@ class Settings:
     hardware_sample_interval_seconds: int = 30
     hardware_metrics_timeout_seconds: int = 5
     hardware_retention_days: int = 90
+    telemetry_unresolved_after_seconds: int = 375
 
 
 def _env_value(name: str, default: str = "") -> str:
@@ -192,6 +194,7 @@ def get_settings(*, load_files=True) -> Settings:
         enable_preview_login=not enable_microsoft_oauth,
         enable_microsoft_oauth=enable_microsoft_oauth,
         internal_proxy_secret=internal_proxy_secret,
+        telemetry_unresolved_after_seconds=unresolved_after_seconds(),
         hardware_telemetry_enabled=hardware_telemetry_enabled,
         hardware_metrics_url=hardware_metrics_url,
         hardware_metrics_token=hardware_metrics_token,

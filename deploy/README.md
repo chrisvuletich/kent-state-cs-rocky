@@ -102,6 +102,7 @@ ROCKY_GRANITE_QUEUE_WAIT_SECONDS=120
 ROCKY_GRANITE_QUEUE_HEARTBEAT_SECONDS=10
 ROCKY_GRANITE_MAX_CONCURRENT=1
 ROCKY_GRANITE_QUEUE_CAPACITY=12
+ROCKY_GRANITE_QUEUE_MAX_PER_OWNER=2
 ROCKY_GRANITE_QUEUE_MAX_BYTES=67108864
 ROCKY_DEFAULT_REASONING_EFFORT=medium
 ROCKY_MAX_CONTEXT_TOKENS=65536
@@ -139,6 +140,7 @@ ROCKY_MAX_CONTEXT_TOKENS=65536
 ROCKY_OLLAMA_TIMEOUT_SECONDS=150
 ROCKY_GRANITE_MAX_CONCURRENT=1
 ROCKY_GRANITE_QUEUE_CAPACITY=12
+ROCKY_GRANITE_QUEUE_MAX_PER_OWNER=2
 ROCKY_GRANITE_QUEUE_HEARTBEAT_SECONDS=10
 ROCKY_GRANITE_QUEUE_MAX_BYTES=67108864
 ROCKY_GRANITE_QUEUE_WAIT_SECONDS=120
@@ -151,6 +153,12 @@ ROCKY_MAX_IMAGE_TOTAL_BYTES=6291456
 ROCKY_MAX_IMAGE_PIXELS=20000000
 ROCKY_MAX_IMAGE_TOTAL_PIXELS=40000000
 ```
+
+Deploy the API and bridge together after draining requests. Production
+generation requires the API-generated owner tag. Match
+`ROCKY_GRANITE_QUEUE_MAX_PER_OWNER` on both services (default 2 active plus
+waiting per person or course group; 0 disables the cap). Verify
+`queue.max_per_owner` and `queue_configuration_matches` on the API's `/ready`.
 
 Granite uses a bounded, process-local FIFO queue when its inference slots are
 occupied. Buffered generation and queued and active stream heartbeats are
@@ -336,7 +344,7 @@ and unset it immediately after the check.
 
 ```sh
 export ROCKY_BASE_URL='https://rocky.cs.kent.edu'
-export ROCKY_EXPECTED_MODEL='gemma4:latest'
+export ROCKY_EXPECTED_MODEL='qwen4-35b-a3b'
 printf 'Rocky deployment test API key: '
 IFS= read -r -s ROCKY_API_KEY
 printf '\n'
@@ -394,11 +402,16 @@ image input when the selected model advertises them. Explicit feature flags
 remain useful when a feature is required but unexpectedly absent: they fail
 instead of silently omitting that path.
 
-After the timeout ladder and longer queue wait are deployed, run the explicit
-classroom-burst check once with a fresh deployment-test key:
+Run the classroom-burst check with six separate test owners, one request
+available per owner. Re-export the dedicated `ROCKY_API_KEY` as shown above
+if unset. Use five more deployment-test keys, never student keys:
 
 ```sh
 export ROCKY_LIVE_DB_NAME='rocky_db'
+printf 'Five additional deployment-test keys, space-separated: '
+IFS= read -r -s ROCKY_QUEUE_EXTRA_KEYS
+printf '\n'
+export ROCKY_QUEUE_EXTRA_KEYS
 printf 'Production MongoDB URI: '
 IFS= read -r -s ROCKY_LIVE_MONGODB_URI
 printf '\n'
@@ -410,23 +423,26 @@ python run-test/integration/deployment_smoke.py \
 
 This starts six small buffered requests together, requires all six to complete
 without `model_busy`, validates every request ID and rate-limit header set, and
-correlates the IDs with permanent telemetry. It passes only when at least five
+correlates the IDs with permanent telemetry. It verifies six distinct owners
+(people or course/group pairs) and passes only when at least five
 requests were actually queued, proving the installed one-active-request policy
 rather than merely proving six requests completed. It does not assume client
 numbering is server arrival order. Queue status and wait time are also visible
-in each Analytics request detail for optional inspection. The deployment-test
-key must have at least six Responses requests left in its current rate-limit
-window.
+in each Analytics request detail for optional inspection.
 
 When both optional capabilities are advertised, either combined form submits
 three short, permanently audited generation requests in addition to model
-discovery. Queue-burst mode submits six more. Use these modes once per
+discovery. Queue-burst mode submits six more. On an idle deployment with
+the default two-request cap, the optional `--include-owner-limit` check
+uses four more requests on the primary key to verify owner-specific refusal
+and recovery. See the [release checklist](RELEASE_CHECKLIST.md).
+Use these modes once per
 deployment rather than as frequent polls.
 
 Unset the key when finished:
 
 ```sh
-unset ROCKY_API_KEY ROCKY_LIVE_API_KEY ROCKY_LIVE_MONGODB_URI ROCKY_LIVE_DB_NAME
+unset ROCKY_API_KEY ROCKY_QUEUE_EXTRA_KEYS ROCKY_LIVE_API_KEY ROCKY_LIVE_MONGODB_URI ROCKY_LIVE_DB_NAME
 ```
 
 ### Rate-limit rollout verification
