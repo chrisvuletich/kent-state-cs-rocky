@@ -30,6 +30,8 @@ export interface ChatMessage {
 	state?: ChatMessageState;
 	persisted?: boolean;
 	images?: ChatImage[];
+	attachmentId?: string;
+	imageCount?: number;
 }
 
 export interface ChatConversation {

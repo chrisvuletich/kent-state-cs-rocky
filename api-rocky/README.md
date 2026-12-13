@@ -115,6 +115,13 @@ retained for inference. The private conversation list, detail and export routes
 return JSON 503 on storage outages. A failed sidebar timestamp refresh does not
 invalidate an already saved message.
 
+The private website POST to `/conversations/<conversation_id>` with
+`{"page": true}` returns the latest 30 messages in chronological order,
+without image bytes. Pass the returned `before` cursor for an older page
+(null means no more pages), or pass a message's `attachment_id` instead
+to retrieve its images. Both references must belong to the same account
+and conversation. Full detail and export requests remain unpaged.
+
 The output ceiling applies to the final model input. An image retained from
 history qualifies for the image limit even if the follow-up is text. If the
 last image is dropped, the text limit applies. An explicit budget above that

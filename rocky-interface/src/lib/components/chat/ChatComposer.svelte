@@ -6,6 +6,7 @@
 	export let value = '';
 	export let sending = false;
 	export let disabled = false;
+	export let switching = false;
 	export let disabledReason = '';
 	export let images: ChatImage[] = [];
 	export let imageInputEnabled = false;
@@ -128,6 +129,7 @@
 		<label class="sr-only" for="rocky-chat-input">Ask Rocky a question</label>
 		<textarea
 			id="rocky-chat-input"
+			disabled={switching}
 			bind:this={textarea}
 			bind:value
 			rows="1"

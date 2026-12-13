@@ -367,6 +367,73 @@ class PriorityReliabilityE2ETests(FrontendBrowserTestCase):
                     self._assert_no_browser_console_errors()
         self._set_viewport("desktop")
 
+    def test_chat_ignores_late_history_and_only_fetches_attachments_on_demand(self):
+        self._login_as_admin()
+        self.driver.execute_script("""
+            const original = window.fetch.bind(window);
+            const message = id => ({message_id: id, role:'user', content:'Topic ' + id});
+            window.historyReads = [];
+            window.fetch = async (url, init) => {
+                if (url === '/api/chat/conversations') {
+                    return Response.json({conversations:['A','B','C'].map(id =>
+                        ({conversation_id:id, title:'Chat ' + id}))});
+                }
+                if (typeof url !== 'string' || !url.startsWith('/api/chat/conversations/')) {
+                    return original(url, init);
+                }
+                window.historyReads.push(url);
+                if (url.endsWith('/B')) {
+                    window.slowSignal = init.signal;
+                    // Deliberately ignore cancellation to simulate a late response body.
+                    await new Promise(resolve => {window.finishSlowRead = resolve;});
+                    return Response.json({messages:[message('B')]});
+                }
+                if (url.endsWith('/C') && !window.failedOnce) {
+                    window.failedOnce = true;
+                    return Response.json({error:'History timed out.'}, {status:504});
+                }
+                if (url.endsWith('?before=prev')) return Response.json({messages:[message('old')]});
+                if (url.endsWith('?attachment=photo')) return Response.json({input_images:[{
+                    type:'input_image',
+                    image_url:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+                }]});
+                return Response.json({messages:[{...message(url.slice(-1)),
+                    attachment_id:'photo',image_count:1}],before:'prev'});
+            };
+        """)
+        self._click_sidebar_destination("Chat")
+
+        def select(title):
+            self._click_element(By.XPATH, f"//button[.//span[normalize-space()='Chat {title}']]")
+
+        def expect_topic(title):
+            self.wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".chat-user-bubble"), "Topic " + title))
+
+        select("A")
+        expect_topic("A")
+        self.driver.find_element(By.ID, "rocky-chat-input").send_keys("Draft")
+        select("B")
+        self.wait.until(lambda d: d.execute_script("return !!window.finishSlowRead"))
+        self.assertFalse(self.driver.find_element(By.ID, "rocky-chat-input").is_enabled())
+        self.assertFalse(self.driver.find_element(By.CSS_SELECTOR, ".chat-composer-footer > button").is_enabled())
+        select("A")
+        self.wait.until(lambda d: d.execute_script("return window.slowSignal.aborted"))
+        self.driver.execute_script("window.finishSlowRead()")
+        expect_topic("A")
+        self.assertIn("conversation=A", self.driver.current_url)
+        self.assertEqual(len(self.driver.execute_script("return window.historyReads")), 2)
+        self._click_element(By.XPATH, "//button[normalize-space()='Show image']")
+        self.wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, ".chat-message-images img")))
+        self._click_element(By.XPATH, "//button[normalize-space()='Load older messages']")
+        expect_topic("old")
+        select("C")
+        self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".chat-history-progress [role=alert]")))
+        self.assertFalse(self.driver.find_element(By.ID, "rocky-chat-input").is_enabled())
+        self._click_element(By.XPATH, "//button[normalize-space()='Retry']")
+        expect_topic("C")
+        self.assertTrue(self.driver.find_element(By.ID, "rocky-chat-input").is_enabled())
+        self._assert_no_framework_error_overlay()
+
     def test_chat_reconciles_browser_history_after_an_active_stream(self):
         self._login_as_admin()
         self.driver.execute_script(

@@ -74,6 +74,7 @@ npm run dev -- --open
 
 ```sh
 npm run build
+npm run test:standalone
 npm run preview
 ```
 
@@ -88,13 +89,12 @@ npm run preview
 
 ## Navigation state
 
-Rocky's workspace uses one root page with small URL parameters rather than a
-separate route for every view. Treat the URL as the active navigation state:
+Treat the URL as the active navigation state:
 
-- `frame` selects the view;
+- the path selects the view (for example, `/chat` or `/dashboard`);
 - `course`, `conversation`, and `doc` select a record within that view;
-- the `rocky_current_frame` cookie is only a one-hour fallback when `frame` is
-  absent, not a second source of active state.
+- the one-hour `rocky_last_frame` cookie restores a view when visiting `/`.
+  The error page links directly to `/dashboard` to avoid reopening a broken view.
 
 Build internal workspace links with `src/lib/navigation/appRoute.ts`. This
 keeps stale parameters from leaking between views and gives links consistent
@@ -138,6 +138,11 @@ aborts the browser stream and refreshes durable conversation history before a
 new request can be sent. Work completed before cancellation and all partial
 prompt/response data remain part of the required institutional audit record.
 
+Reopening a chat loads the latest 30 messages. **Load older messages** adds
+another page without changing the full export or model context. Switching
+chats cancels stale reads and pauses sending until the selected chat loads.
+History requests time out after 12 seconds at the proxy and 15 in the browser.
+
 ## Built-in chat image attachments
 
 When Rocky and Granite both advertise image input with matching limits, the
@@ -148,8 +153,9 @@ pixel checks for useful feedback; the Rocky and Granite services still perform
 the authoritative validation before inference.
 
 The SvelteKit proxy reconstructs the supported Responses API content blocks
-and never fetches remote image URLs. Attached images are shown in optimistic
-messages and in reopened owned conversation history. They are covered by the
+and never fetches remote image URLs. Attached images appear immediately when
+sending. Reopened chats load them on demand with **Show image** or when
+restoring a failed prompt for retry. They are covered by the
 same institutional logging notice as prompts and responses.
 
 Production must set `BODY_SIZE_LIMIT=10M` in the frontend environment. The

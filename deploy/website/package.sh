@@ -7,6 +7,7 @@ cd "$repo"
 [[ $# == 1 && -f $1/build/index.js && -f $1/package.json ]] ||
     { echo 'Usage: bash deploy/website/package.sh /path/to/built/rocky-interface' >&2; exit 1; }
 build=$(cd "$1" && pwd -P)
+node "$repo/rocky-interface/scripts/check-standalone.mjs" "$build" >&2
 release=$(mktemp -d)
 mkdir -p "$release/rocky-interface"
 export COPYFILE_DISABLE=1

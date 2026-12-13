@@ -17,6 +17,7 @@ import sys
 from threading import Lock
 from concurrent.futures import Future
 
+from bson import ObjectId
 from flask import Flask, g, request, jsonify, Response
 from werkzeug.exceptions import BadRequest, HTTPException
 import requests
@@ -2158,6 +2159,55 @@ def export_conversation(conversation_id):
         "error": "Unsupported export format. Use json or markdown."
     }), 400
 
+HISTORY_PAGE_SIZE = 30
+
+
+def owned_history_message(owner, reference, *, images=False):
+    query = {**owner, "_id": ObjectId(reference)}
+    fields = {"conversation_id": 1, "user_id": 1, "created_at": 1}
+    if images:
+        query["role"] = "user"
+        fields["role"] = fields["input_images"] = 1
+    options = {"projection": fields} if DB_BACKEND == "mongodb" else {}
+    row = messages_col.find_one(query, **options)
+    # Mongita's _id shortcut may ignore the other query fields.
+    if row and all(row.get(key) == value for key, value in query.items()):
+        return row
+    return None
+
+
+def history_page(owner, before=None):
+    """Walk the transcript index backwards, with a stable tie-break for equal timestamps."""
+    options = {"projection": {"input_images.image_base64": 0}} if DB_BACKEND == "mongodb" else {}
+    order = [("created_at", -1), ("_id", -1)]
+    rows = []
+    if before is not None:
+        anchor = owned_history_message(owner, before)
+        if not anchor:
+            return None
+        # Two simple index ranges avoid rescanning newer pages for equal times.
+        timestamp = anchor["created_at"]
+        tied = {**owner, "created_at": timestamp, "_id": {"$lt": anchor["_id"]}}
+        rows.extend(messages_col.find(tied, sort=order, limit=HISTORY_PAGE_SIZE + 1, **options))
+        owner = {**owner, "created_at": {"$lt": timestamp}}
+
+    remaining = HISTORY_PAGE_SIZE + 1 - len(rows)
+    if remaining:
+        rows.extend(messages_col.find(owner, sort=order, limit=remaining, **options))
+
+    page = rows[:HISTORY_PAGE_SIZE]
+    messages = []
+    for row in reversed(page):
+        # No inline image bytes on the browsing path, including for local Mongita.
+        images = row.pop("input_images", None)
+        message = clean_message_for_export(row)
+        if images and row.get("role") == "user":
+            message["attachment_id"] = str(row["_id"])
+            message["image_count"] = len(images)
+        messages.append(message)
+    return {"messages": messages, "before": str(page[-1]["_id"]) if len(rows) > len(page) else None}
+
+
 @app.route("/conversations/<conversation_id>", methods=["POST"])
 def get_conversation(conversation_id):
     payload = request.get_json(silent=True)
@@ -2176,6 +2226,32 @@ def get_conversation(conversation_id):
         return jsonify({"error": "Missing chat user context."}), 400
 
     user_id = chat_user_context["user_id"]
+
+    if payload.get("page") is True:
+        owner = {"conversation_id": conversation_id, "user_id": user_id}
+        before = payload.get("before")
+        attachment = payload.get("attachment_id")
+        if (before is not None and attachment is not None) or any(
+            value is not None and (not isinstance(value, str) or not ObjectId.is_valid(value))
+            for value in (before, attachment)
+        ):
+            return jsonify({"error": "Invalid history reference."}), 400
+        try:
+            conversation = conversations_col.find_one(owner)
+            if not conversation:
+                return jsonify({"error": "Conversation not found"}), 404
+            if attachment is not None:
+                row = owned_history_message(owner, attachment, images=True)
+                images = clean_input_images_for_export((row or {}).get("input_images"))
+                if not images:
+                    return jsonify({"error": "Images not found."}), 404
+                return jsonify({"input_images": images})
+            page = history_page(owner, before)
+            if page is None:
+                return jsonify({"error": "History page not found."}), 404
+            return jsonify(conversation=clean_conversation_for_list(conversation), **page)
+        except Exception as error:
+            return conversation_storage_error(error)
 
     conversation, messages, failure = read_owned_conversation(conversation_id, user_id)
     if failure is not None:

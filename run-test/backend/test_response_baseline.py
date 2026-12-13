@@ -351,6 +351,39 @@ class ResponseBaseline(unittest.TestCase):
         api.conversations_col.insert_one({"user_id": "u", "conversation_id": cid})
         return cid
 
+    def test_history_pages_preserve_order_privacy_and_full_export(self):
+        api = self.api
+        cid = self.enable_web()
+        api.DB_BACKEND = "mongita"
+        image = dict(type="input_image", mime_type="image/png", image_base64="QUJDRA==", byte_length=4)
+        for i in range(5):
+            api.save_message(cid, "u", "user", str(i), input_images=[image], status="failed")
+        api.messages_col.update_many({}, {"$set": {"created_at": "same"}})
+        other = dict(user_id="other", conversation_id=cid, role="user", input_images=[image])
+        foreign = str(api.messages_col.insert_one(other).inserted_id)
+        path = f"/conversations/{cid}"
+        with api.app.test_client() as client, patch.object(api, "HISTORY_PAGE_SIZE", 2):
+            def page(**fields):
+                return client.post(path, json={"page": True, **fields})
+
+            latest = page().json
+            self.assertNotIn("QUJDRA", str(latest))
+            self.assertEqual([m["content"] for m in latest["messages"]], ["3", "4"])
+            middle = page(before=latest["before"]).json
+            self.assertEqual([m["content"] for m in middle["messages"]], ["1", "2"])
+            first = page(before=middle["before"]).json
+            self.assertIsNone(first["before"])
+            message, = first["messages"]
+            self.assertEqual((message["content"], message["image_count"]), ("0", 1))
+            self.assertIn("QUJDRA", page(attachment_id=message["attachment_id"]).json["input_images"][0]["image_url"])
+            self.assertEqual(page(attachment_id=foreign).status_code, 404)
+            self.assertEqual(page(before=foreign).status_code, 404)
+            self.assertEqual(page(before={"$ne": None}).status_code, 400)
+            self.assertEqual(page(attachment_id="invalid").status_code, 400)
+            exported = client.post(path + "/export", json={}).json["messages"]
+            self.assertEqual(len(exported), 5)
+            self.assertIn("QUJDRA", str(exported))
+
     def test_private_history_outages_return_json_without_database_details(self):
         api = self.api
         cid = self.enable_web()

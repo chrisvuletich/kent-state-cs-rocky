@@ -2,6 +2,7 @@
 	import { routePage } from '$lib/stores/routePage';
 	import { onMount, tick } from 'svelte';
 	import { fetchCourses } from '$lib/api/content';
+	import { readHistory } from '$lib/chat/history';
 	import CourseCard from '$lib/components/cards/CourseCard.svelte';
 	import ViewShell from '$lib/components/ViewShell.svelte';
 	import { openCourseComposer } from '$lib/stores/courseComposerStore';
@@ -69,9 +70,8 @@
 		chatsLoading = true;
 		chatsError = null;
 		try {
-			const conversationResponse = await fetch('/api/chat/conversations', { method: 'POST' });
-			const conversationData = await conversationResponse.json().catch(() => ({}));
-			if (conversationResponse.ok && Array.isArray(conversationData?.conversations)) {
+			const conversationData = await readHistory('');
+			if (Array.isArray(conversationData?.conversations)) {
 				recentChats = conversationData.conversations.slice(0, 5);
 			} else {
 				chatsError = 'Recent chats are unavailable right now.';

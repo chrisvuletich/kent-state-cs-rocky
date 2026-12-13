@@ -10,6 +10,7 @@
 	import ChatStatusNotice from '$lib/components/chat/ChatStatusNotice.svelte';
 	import ChatWelcome from '$lib/components/chat/ChatWelcome.svelte';
 	import { conversationLabel } from '$lib/chat/conversations';
+	import { historyImages, historyPage, readHistory } from '$lib/chat/history';
 	import {
 		chatExceptionFailure,
 		chatHttpFailure,
@@ -17,11 +18,7 @@
 		type ChatFailure
 	} from '$lib/chat/errors';
 	import { consumeRockyResponseStream, RockyResponseStreamError } from '$lib/chat/responseStream';
-	import {
-		ImageAttachmentError,
-		prepareImageAttachments,
-		storedChatImages
-	} from '$lib/chat/imageAttachments';
+	import { ImageAttachmentError, prepareImageAttachments } from '$lib/chat/imageAttachments';
 	import { buildAppUrl, parseConversationId } from '$lib/navigation/appRoute';
 	import type {
 		ChatAvailability,
@@ -40,6 +37,12 @@
 	let conversations: ChatConversation[] = [];
 	let loadingConversations = false;
 	let loadingConversationId = '';
+	let failedConversationId = '';
+	let before: string | null = null;
+	let loadingOlder = false;
+	let loadingImagesId = '';
+	let historyExtras = new AbortController();
+	let listRequest: AbortController | null = null;
 	let conversationListError = '';
 	let sending = false;
 	let exporting = false;
@@ -63,21 +66,24 @@
 	let imageLimits: ChatImageLimits | null = null;
 	let addingImages = false;
 	let conversationUrlSyncInFlight = '';
-	let conversationListRevision = 0;
 	let pendingConversationLocation: string | null | undefined;
 	let chatCapabilitiesLoaded = false;
 	let checkingChatCapabilities = false;
 
+	$: targetId = loadingConversationId || failedConversationId || conversationId;
+	$: switching = Boolean(loadingConversationId || failedConversationId);
 	$: activeConversation = conversations.find(
-		(conversation) => conversation.conversation_id === conversationId
+		(conversation) => conversation.conversation_id === targetId
 	);
 	$: conversationTitle = activeConversation ? conversationLabel(activeConversation) : '';
-	$: composerDisabled = retryBlocked || availability === 'unavailable';
-	$: composerDisabledReason = retryBlocked
-		? 'Please wait before trying again.'
-		: availability === 'unavailable'
-			? 'Rocky AI is temporarily unavailable. Check the service again before sending.'
-			: '';
+	$: composerDisabled = switching || retryBlocked || availability === 'unavailable';
+	$: composerDisabledReason = switching
+		? 'Open a conversation first.'
+		: retryBlocked
+			? 'Please wait before trying again.'
+			: availability === 'unavailable'
+				? 'Rocky AI is temporarily unavailable. Check the service again before sending.'
+				: '';
 
 	async function syncConversationUrl(selectedConversationId: string): Promise<void> {
 		const normalizedId = parseConversationId(selectedConversationId);
@@ -203,7 +209,15 @@
 	}
 
 	async function addImages(files: File[]) {
-		if (!imageInputEnabled || !imageLimits || sending || addingImages || files.length === 0) return;
+		if (
+			switching ||
+			!imageInputEnabled ||
+			!imageLimits ||
+			sending ||
+			addingImages ||
+			files.length === 0
+		)
+			return;
 		addingImages = true;
 		errorMessage = '';
 		noticeTone = 'error';
@@ -233,7 +247,9 @@
 			(!userMessage.trim() && userImages.length === 0) ||
 			sending ||
 			addingImages ||
-			composerDisabled
+			composerDisabled ||
+			loadingConversationId ||
+			failedConversationId
 		)
 			return;
 		let requestPersisted = false;
@@ -297,7 +313,7 @@
 				const data = await response.json().catch(() => null);
 				if (typeof data?.conversation_id === 'string') setConversationId(data.conversation_id);
 				requestPersisted = requestPersisted || data?.message_stored === true;
-				if (conversationId) await loadConversations(false);
+				if (conversationId) void loadConversations(false);
 				requestFailure = chatHttpFailure(response.status, data, {
 					retryAfter: response.headers.get('retry-after'),
 					requestId
@@ -331,7 +347,7 @@
 						{ error: { code: 'max_output_tokens' } },
 						{ requestId }
 					);
-					await loadConversations(false);
+					void loadConversations(false);
 					throw new Error(requestFailure.message);
 				}
 				if (typeof data?.output_text !== 'string' || !data.output_text.trim()) {
@@ -365,7 +381,7 @@
 					}
 				];
 				availability = 'available';
-				await loadConversations(false);
+				void loadConversations(false);
 				return;
 			}
 
@@ -414,7 +430,7 @@
 					{ error: { code: 'max_output_tokens' } },
 					{ requestId }
 				);
-				await loadConversations(false);
+				void loadConversations(false);
 				throw new Error(requestFailure.message);
 			}
 
@@ -427,7 +443,7 @@
 			);
 
 			availability = 'available';
-			await loadConversations(false);
+			void loadConversations(false);
 		} catch (error) {
 			const caughtError =
 				request.signal.aborted && !isAbortError(error)
@@ -484,12 +500,15 @@
 				sending = false;
 			}
 			const shouldReconcileLocation = pendingConversationLocation !== undefined;
-			if (stoppedRequest && !shouldReconcileLocation) {
-				await loadConversations(false);
-				if (conversationId) await loadConversation(conversationId, false);
-				if (!errorMessage) errorMessage = stoppedNotice;
+			if (stoppedRequest && !shouldReconcileLocation && !historyExtras.signal.aborted) {
+				void loadConversations(false);
+				const stoppedId = conversationId;
+				if (stoppedId) await loadConversation(stoppedId, false);
+				if (!errorMessage && conversationId === stoppedId && !loadingConversationId)
+					errorMessage = stoppedNotice;
 			}
-			if (shouldReconcileLocation) await flushPendingConversationLocation();
+			if (shouldReconcileLocation && !historyExtras.signal.aborted)
+				await flushPendingConversationLocation();
 			await tick();
 			messageList?.scrollToBottom('smooth');
 		}
@@ -500,39 +519,57 @@
 		cancelStreamScroll();
 	}
 
-	async function restoreFailedMessage() {
-		if (!failedMessage || sending) return;
-		const retryText = failedMessage.content;
-		const retryImages = failedMessage.images || [];
-		if (!failedMessage.persisted) {
-			messages = messages.filter((message) => message.id !== failedMessage?.id);
+	async function loadImages(message: ChatMessage) {
+		if (message.images?.length || !message.attachmentId) return true;
+		if (loadingImagesId || switching) return false;
+		const { signal } = historyExtras;
+		loadingImagesId = message.id;
+		try {
+			const loaded = await historyImages(conversationId, message, signal);
+			if (signal.aborted) return false;
+			message.images = loaded;
+			messages = [...messages];
+			return true;
+		} catch {
+			if (!signal.aborted) {
+				errorMessage = 'Unable to load the attached images. Please try again.';
+				noticeTone = 'error';
+			}
+			return false;
+		} finally {
+			if (!signal.aborted) loadingImagesId = '';
 		}
+	}
+
+	async function restoreFailedMessage() {
+		const failed = failedMessage;
+		if (!failed || sending || switching || !(await loadImages(failed))) return;
+		if (failedMessage !== failed || sending || switching) return;
+		if (!failed.persisted) messages = messages.filter((message) => message.id !== failed.id);
 		failedMessage = null;
 		errorMessage = '';
 		noticeTone = 'error';
-		input = retryText;
-		images = [...retryImages];
+		input = failed.content;
+		images = [...(failed.images || [])];
 		await composer?.focus();
 	}
 
 	async function loadConversations(showLoading = true) {
-		const revision = ++conversationListRevision;
+		listRequest?.abort();
+		const request = new AbortController();
+		listRequest = request;
 		if (showLoading) loadingConversations = true;
 		conversationListError = '';
 		try {
-			const response = await fetch('/api/chat/conversations', { method: 'POST' });
-			const data = await response.json().catch(() => null);
-			if (!response.ok || !Array.isArray(data?.conversations)) {
-				throw new Error(userFacingError(data, 'Unable to load conversations.'));
-			}
-			if (revision !== conversationListRevision) return;
-			conversations = data.conversations;
+			const data = await readHistory('', request.signal);
+			if (!Array.isArray(data?.conversations)) throw new Error('Unable to load conversations.');
+			if (!request.signal.aborted) conversations = data.conversations;
 		} catch (error) {
-			if (revision !== conversationListRevision) return;
-			conversationListError =
-				error instanceof Error ? error.message : 'Unable to load conversations.';
+			if (!request.signal.aborted)
+				conversationListError =
+					error instanceof Error ? error.message : 'Unable to load conversations.';
 		} finally {
-			if (revision === conversationListRevision) loadingConversations = false;
+			if (listRequest === request) loadingConversations = false;
 		}
 	}
 
@@ -540,80 +577,79 @@
 		void loadConversations();
 	}
 
+	function cancelHistory() {
+		conversationRequest?.abort();
+		conversationRequest = null;
+		historyExtras.abort();
+		historyExtras = new AbortController();
+		loadingImagesId = '';
+		loadingOlder = false;
+		loadingConversationId = '';
+		failedConversationId = '';
+	}
+
+	async function loadOlder() {
+		if (!before || loadingOlder || sending || switching) return;
+		const { signal } = historyExtras;
+		loadingOlder = true;
+		try {
+			const page = await historyPage(conversationId, before, signal);
+			if (signal.aborted) return;
+			const anchor = messageList?.firstMessageOffset();
+			messages = [...page.messages, ...messages];
+			before = page.before;
+			await tick();
+			if (!signal.aborted && anchor) messageList?.restoreOffset(anchor);
+		} catch {
+			if (!signal.aborted) {
+				errorMessage = 'Unable to load older messages. Please try again.';
+				noticeTone = 'error';
+			}
+		} finally {
+			if (!signal.aborted) loadingOlder = false;
+		}
+	}
+
 	async function loadConversation(selectedConversationId: string, offerFailedRetry = true) {
 		if (!selectedConversationId || sending || addingImages) return;
-		conversationRequest?.abort();
+		cancelHistory();
 		const request = new AbortController();
 		conversationRequest = request;
 		errorMessage = '';
 		noticeTone = 'error';
 		loadingConversationId = selectedConversationId;
-
+		if (isMobile) historyCollapsed = true;
 		try {
-			const response = await fetch(
-				`/api/chat/conversations/${encodeURIComponent(selectedConversationId)}`,
-				{
-					method: 'POST',
-					signal: request.signal
-				}
-			);
-			const data = await response.json().catch(() => null);
-			if (!response.ok) throw new Error(userFacingError(data, 'Unable to load conversation.'));
-
+			const page = await historyPage(selectedConversationId, null, request.signal);
+			if (request.signal.aborted) return;
 			images = [];
 			setConversationId(selectedConversationId, false);
-			messages = Array.isArray(data?.messages)
-				? data.messages
-						.filter(
-							(message: { role?: unknown; content?: unknown }) =>
-								(message.role === 'user' || message.role === 'assistant') &&
-								typeof message.content === 'string'
-						)
-						.map(
-							(message: {
-								message_id?: string;
-								role: 'user' | 'assistant';
-								content: string;
-								input_images?: unknown;
-								created_at?: string;
-								status?: 'sent' | 'failed' | 'pending';
-							}) => {
-								const id = message.message_id || messageId();
-								return {
-									id,
-									role: message.role,
-									content: message.content,
-									createdAt: message.created_at,
-									state:
-										message.status && message.status !== 'sent'
-											? ('failed' as const)
-											: ('sent' as const),
-									persisted: true,
-									images: storedChatImages(message.input_images, id)
-								};
-							}
-						)
-				: [];
+			messages = page.messages;
+			before = page.before;
 			failedMessage = offerFailedRetry
 				? [...messages]
 						.reverse()
 						.find((message) => message.role === 'user' && message.state === 'failed') || null
 				: null;
-			if (isMobile) historyCollapsed = true;
+			loadingConversationId = '';
 			await tick();
-			// Open on the most recent exchange, which is where the reader left off.
-			messageList?.scrollToBottom('auto');
+			if (!request.signal.aborted) messageList?.scrollToBottom('instant');
 		} catch (error) {
-			if (error instanceof DOMException && error.name === 'AbortError') return;
+			if (request.signal.aborted) return;
+			failedConversationId = selectedConversationId;
 			errorMessage = error instanceof Error ? error.message : 'Unable to load conversation.';
 		} finally {
-			if (conversationRequest === request) loadingConversationId = '';
+			if (conversationRequest === request) {
+				conversationRequest = null;
+				loadingConversationId = '';
+			}
 		}
 	}
 
 	async function resetConversation(focusComposer = true) {
 		if (addingImages) return;
-		conversationRequest?.abort();
+		cancelHistory();
+		before = null;
 		setConversationId('', false);
 		messages = [];
 		input = '';
@@ -627,6 +663,8 @@
 	}
 
 	async function newConversation() {
+		if (sending || addingImages) return;
+		await resetConversation(false);
 		await goto(buildAppUrl($page.url, { frame: 'chat' }), { reset: false });
 		await syncConversationFromLocation();
 		if (!sending && !addingImages) await composer?.focus();
@@ -634,12 +672,19 @@
 
 	async function selectConversation(selectedConversationId: string) {
 		const normalizedId = parseConversationId(selectedConversationId);
-		if (!normalizedId) return;
+		if (!normalizedId || sending || addingImages) return;
+		if (normalizedId === conversationId && !switching) {
+			if (isMobile) historyCollapsed = true;
+			return;
+		}
+		cancelHistory();
+		loadingConversationId = normalizedId;
 		if (parseConversationId($page.url.searchParams.get('conversation')) !== normalizedId) {
 			await goto(buildAppUrl($page.url, { frame: 'chat', conversationId: normalizedId }), {
 				reset: false
 			});
 		}
+		if (loadingConversationId !== normalizedId) return;
 		await syncConversationFromLocation();
 	}
 
@@ -664,13 +709,18 @@
 			);
 		}
 		if (requestedConversationId) {
-			if (requestedConversationId !== conversationId) {
+			if (requestedConversationId === conversationId && !failedConversationId) {
+				// A -> B -> A must cancel B even though A is still in memory.
+				cancelHistory();
+				if (isMobile) historyCollapsed = true;
+			} else {
 				await loadConversation(requestedConversationId);
 			}
 			return;
 		}
 
-		if (conversationId) await resetConversation(false);
+		if (conversationId || loadingConversationId || failedConversationId)
+			await resetConversation(false);
 	}
 
 	async function syncConversationFromLocation(): Promise<void> {
@@ -702,13 +752,15 @@
 	}
 
 	async function exportConversation() {
-		if (!conversationId || exporting) return;
+		if (!conversationId || exporting || switching) return;
+		const exportId = conversationId;
 		exporting = true;
 		errorMessage = '';
 		noticeTone = 'error';
 		try {
 			const response = await fetch('/api/chat/export', {
 				method: 'POST',
+				signal: AbortSignal.timeout(60000),
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ conversation_id: conversationId, format: 'markdown' })
 			});
@@ -721,13 +773,14 @@
 			const url = URL.createObjectURL(blob);
 			const link = document.createElement('a');
 			link.href = url;
-			link.download = `rocky-conversation-${conversationId}.md`;
+			link.download = `rocky-conversation-${exportId}.md`;
 			document.body.appendChild(link);
 			link.click();
 			link.remove();
 			URL.revokeObjectURL(url);
 		} catch (error) {
-			errorMessage = error instanceof Error ? error.message : 'Unable to export conversation.';
+			if (conversationId === exportId && !switching)
+				errorMessage = error instanceof Error ? error.message : 'Unable to export conversation.';
 		} finally {
 			exporting = false;
 		}
@@ -770,6 +823,8 @@
 
 	onDestroy(() => {
 		conversationRequest?.abort();
+		listRequest?.abort();
+		historyExtras.abort();
 		generationRequest?.abort();
 		cancelStreamScroll();
 		if (availabilityTimer) clearInterval(availabilityTimer);
@@ -780,7 +835,7 @@
 <div class:chat-layout-history-collapsed={historyCollapsed} class="chat-layout">
 	<ChatHistoryPanel
 		{conversations}
-		activeConversationId={conversationId}
+		activeConversationId={targetId}
 		loading={loadingConversations}
 		{loadingConversationId}
 		busy={sending || addingImages}
@@ -803,7 +858,7 @@
 		<ChatHeader
 			{conversationTitle}
 			{availability}
-			canExport={Boolean(conversationId)}
+			canExport={Boolean(conversationId) && !switching}
 			{exporting}
 			onOpenHistory={openHistory}
 			onExport={exportConversation}
@@ -811,10 +866,31 @@
 		/>
 
 		<div class="chat-content">
-			{#if messages.length === 0 && !sending}
+			{#if switching}
+				<div class="chat-history-progress">
+					{#if loadingConversationId}
+						<p role="status">Loading conversation…</p>
+					{:else}
+						<p role="alert">{errorMessage}</p>
+						<button type="button" onclick={() => loadConversation(failedConversationId)}
+							>Retry</button
+						>
+						<button type="button" onclick={newConversation}>New chat</button>
+					{/if}
+				</div>
+			{:else if messages.length === 0 && !sending}
 				<ChatWelcome onSelectPrompt={selectStarterPrompt} />
 			{:else}
-				<ChatMessageList bind:this={messageList} {messages} {sending} />
+				<ChatMessageList
+					bind:this={messageList}
+					{messages}
+					{sending}
+					hasOlder={Boolean(before)}
+					{loadingOlder}
+					{loadingImagesId}
+					onLoadOlder={loadOlder}
+					onLoadImages={loadImages}
+				/>
 			{/if}
 
 			<div class="chat-bottom-region">
@@ -834,7 +910,7 @@
 					</div>
 				{/if}
 				<ChatStatusNotice
-					message={errorMessage}
+					message={switching ? '' : errorMessage}
 					tone={noticeTone}
 					canRetry={Boolean(failedMessage) && !retryBlocked}
 					onRetry={restoreFailedMessage}
@@ -844,7 +920,8 @@
 					bind:this={composer}
 					bind:value={input}
 					{images}
-					{imageInputEnabled}
+					imageInputEnabled={imageInputEnabled && !switching}
+					{switching}
 					{addingImages}
 					maxImages={imageLimits?.maxImages || 0}
 					{sending}

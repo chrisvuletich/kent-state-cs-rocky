@@ -88,6 +88,12 @@ def acceptance_steps(*, include_browser: bool = True) -> list[AcceptanceStep]:
             cwd=FRONTEND_DIR,
             environment=TEST_WEB_ENV,
         ),
+        AcceptanceStep(
+            "standalone frontend routes",
+            (NPM, "run", "test:standalone"),
+            cwd=FRONTEND_DIR,
+            environment=TEST_WEB_ENV,
+        ),
     ]
     if include_browser:
         steps.append(

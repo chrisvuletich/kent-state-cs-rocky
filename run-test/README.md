@@ -173,6 +173,7 @@ installing the backend, compatibility-test, Granite, and frontend dependencies.
 It runs backend tests, Granite tests, frontend unit tests, Svelte type checks,
 formatting checks, a production frontend build using safe testing-mode values
 (including the buffered `ROCKY_ENABLE_STREAMING=false` baseline),
+signed-in routes from an isolated Node build without `node_modules`,
 and browser tests. It continues after a failed step so one run reports every
 failing surface, then exits nonzero if any step failed. `--skip-browser` is for
 machines without Chrome/Edge or WebDriver; do not use it for the final release
@@ -205,7 +206,7 @@ the frontend suite.
 
 The frontend also has Node-based checks. From `rocky-interface`, run
 `npm run lint`, `npm run check`, `npm run test:unit`, `npm run test:coverage`,
-and `npm run build`.
+`npm run build`, and `npm run test:standalone`.
 Those direct commands expect the frontend `.env` described in
 `rocky-interface/README.md`; the full test runner supplies its own testing
 environment.

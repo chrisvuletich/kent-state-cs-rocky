@@ -5,6 +5,8 @@
 	import type { ChatMessage } from '$lib/types/chat';
 
 	export let message: ChatMessage;
+	export let loadingImagesId = '';
+	export let onLoadImages: (message: ChatMessage) => void;
 
 	let copied = false;
 	let copyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -69,6 +71,19 @@
 						/>
 					{/each}
 				</div>
+			{:else if message.attachmentId}
+				<button
+					class="chat-history-action"
+					type="button"
+					disabled={Boolean(loadingImagesId)}
+					onclick={() => onLoadImages(message)}
+				>
+					{loadingImagesId === message.id
+						? 'Loading…'
+						: message.imageCount === 1
+							? 'Show image'
+							: `Show ${message.imageCount} images`}
+				</button>
 			{/if}
 			{#if message.content}<span class="chat-user-text">{message.content}</span>{/if}
 			{#if message.state === 'failed'}

@@ -7,6 +7,10 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig(({ mode, command }) => {
 	const baseConfig = {
 		plugins: [sveltekit({ adapter: adapter() })],
+		// Rocky deploys build/ without node_modules. Chat and Help import these
+		// renderers on the server, even before a user opens a message.
+		// In dev, leave CommonJS loading to Node (highlight.js uses require).
+		ssr: command === 'build' ? { noExternal: ['highlight.js', 'katex'] } : undefined,
 		resolve: { alias: { $lib: fileURLToPath(new URL('./src/lib', import.meta.url)) } },
 		optimizeDeps: {
 			exclude: ['@azure/msal-browser']

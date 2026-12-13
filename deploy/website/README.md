@@ -14,8 +14,9 @@ create a new database, load sample users or grant administrator privileges.
 2. Run the frontend unit tests, type checks and production build. Use the Kent
    Microsoft **public** client and tenant IDs and temporary, independent random
    secrets for local verification. Never use Rocky's production secrets locally.
-   Check the built adapter in a clean directory with just `package.json` and
-   `build/`. If a future build needs external Node packages, revise the
+   Run `npm run test:standalone` to check signed-in Chat, Help and Dashboard
+   rendering with only `package.json` and `build/`. Packaging repeats this check.
+   If a future build needs external Node packages, revise the
    packaging first. Do not deploy a Mac's `node_modules`.
 3. At the repository root, run
    `bash deploy/website/package.sh /absolute/path/to/built/rocky-interface`.

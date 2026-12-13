@@ -104,6 +104,10 @@ jobs:
           PUBLIC_ENABLE_MICROSOFT_OAUTH: "false"
         run: npm run build
 
+      - name: Check authenticated pages without node_modules
+        working-directory: rocky-interface
+        run: npm run test:standalone
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:

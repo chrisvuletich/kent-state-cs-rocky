@@ -20,7 +20,7 @@
 				Rocky could not load this page. Try again in a moment.
 			{/if}
 		</p>
-		<a class="error-action" href="/" data-sveltekit-reload>Go to Rocky</a>
+		<a class="error-action" href="/dashboard" data-sveltekit-reload>Go to dashboard</a>
 	</div>
 </section>
 

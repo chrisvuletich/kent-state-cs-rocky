@@ -446,6 +446,37 @@
 	overflow: hidden;
 }
 
+.chat-history-progress {
+	display: flex;
+	flex: 1;
+	flex-wrap: wrap;
+	align-content: center;
+	justify-content: center;
+	gap: var(--space-md);
+	padding: var(--space-lg);
+	text-align: center;
+}
+
+.chat-history-progress p {
+	width: 100%;
+}
+
+.chat-history-progress button,
+.chat-history-action {
+	align-self: center;
+	padding: 8px 12px;
+	border: 1px solid var(--chat-border);
+	border-radius: var(--radius-md);
+	background: var(--color-bg-primary);
+	color: var(--chat-navy);
+	font-size: var(--font-size-sm);
+	cursor: pointer;
+}
+
+.chat-history-action:disabled {
+	cursor: wait;
+}
+
 .chat-welcome {
 	display: flex;
 	width: min(820px, calc(100% - 48px));

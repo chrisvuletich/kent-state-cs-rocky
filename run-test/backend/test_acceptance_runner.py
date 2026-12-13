@@ -41,6 +41,7 @@ class AcceptanceRunnerTests(unittest.TestCase):
                 "frontend type checks",
                 "frontend formatting",
                 "frontend production build",
+                "standalone frontend routes",
                 "frontend browser tests",
             ],
         )
@@ -51,7 +52,7 @@ class AcceptanceRunnerTests(unittest.TestCase):
     def test_skip_browser_retains_all_non_browser_release_checks(self):
         steps = acceptance.acceptance_steps(include_browser=False)
 
-        self.assertEqual(len(steps), 6)
+        self.assertEqual(len(steps), 7)
         self.assertNotIn("frontend browser tests", [step.name for step in steps])
 
     def test_frontend_steps_pin_streaming_to_the_buffered_test_baseline(self):

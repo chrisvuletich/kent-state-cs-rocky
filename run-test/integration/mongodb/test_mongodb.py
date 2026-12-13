@@ -353,6 +353,28 @@ class MongoTests(unittest.TestCase):
         self.assertLessEqual(plan["executionStats"]["totalDocsExamined"], 25)
         self.assertNotIn("'stage': 'SORT'", str(plan["queryPlanner"]["winningPlan"]))
 
+    def test_display_history_is_bounded_with_tied_timestamps_and_new_turns(self):
+        api = self.load_chat_api()
+        owner = dict(conversation_id="c", user_id="u")
+        self.db.messages.insert_many([
+            dict(**owner, created_at="same", role="user", content=str(n),
+                 input_images=[{"image_base64": "not-for-the-list"}]) for n in range(100)
+        ])
+        latest = api.history_page(owner)
+        self.assertNotIn("not-for-the-list", str(latest))
+        self.assertEqual(latest["messages"][0]["content"], "70")
+        self.db.messages.insert_one(dict(**owner, created_at="z", content="newer"))
+        self.commands.reads.clear()
+        older = api.history_page(owner, latest["before"])
+        self.assertEqual([row["content"] for row in older["messages"]], list(map(str, range(40, 70))))
+        query = self.commands.reads[-1]
+        self.assertEqual(query["limit"], 31)
+        self.assertEqual(query["projection"]["input_images.image_base64"], 0)
+        self.assert_indexed_reads(32)
+        for wrong in (dict(owner, user_id="other"), dict(owner, conversation_id="other")):
+            self.assertIsNone(api.history_page(wrong, latest["before"]))
+            self.assertIsNone(api.owned_history_message(wrong, latest["before"], images=True))
+
     def test_recent_history_skips_a_long_failed_tail(self):
         api = self.load_chat_api()
         documents = [dict(_id=n, created_at="same", conversation_id="c", user_id="u",
